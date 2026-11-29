@@ -1101,6 +1101,10 @@ def load_project_preview(proj_title):
         return html.Div([html.H4(proj["title"]), html.P(f"Error reading metadata: {meta_path}")])
     # Show some info and table (ag-grid if available)
     children = []
+    software_name = read_pangenome_software(path)
+    software_info = (html.Div([html.B("Pan-genome software: "), software_name], id="pangenome_software_label",
+                              style={"fontSize": "0.95em", "marginBottom": "4px"})
+                     if software_name else None)
 
     ##########################################################################
     # geographical map
@@ -1211,6 +1215,7 @@ def load_project_preview(proj_title):
                                                         dbc.CardBody(
                                                             [
                                                                 html.Small("Click on rows (or use the checkboxes) to select the genomes to analyze.", style={"color": "grey"}),
+                                                                software_info,
                                                                 html.Div(id="reference_label", style={"color": "grey", "fontSize": "0.875em", "marginBottom": "4px"}),
                                                                 html.H5(f"Genomes: {len(df)} / {len(df)} selected", id="nb_genomes_metadata", style={"color": "green"}),
                                                                 html.Div([
@@ -1245,6 +1250,8 @@ def load_project_preview(proj_title):
             [html.Tr([html.Td(str(v)) for v in row]) for row in df.head(50).values.tolist()],
             style={"maxHeight":"400px","overflow":"auto","display":"block"}
         )
+        if software_info is not None:
+            children.append(software_info)
         children.append(tbl)
     # small action buttons placeholders (update graphs)
     
@@ -1503,6 +1510,7 @@ def load_project_preview(proj_title):
                                     ], style={'display': 'inline-block'}),
                             ]),
                             html.Div(id='pav_search_status', style={'marginTop': '4px', 'fontSize': '13px', 'color': '#555'}),
+                            dcc.Store(id='pav_tables_filtered', data=False),
                             
                             html.Br(),
                             # html.Div([
@@ -1814,6 +1822,11 @@ def load_project_preview(proj_title):
                                                                                                     'borderRadius': '3px',
                                                                                                     'marginRight': '6px'}),
                                                                                                 html.Span("Strain-specific genes", id="circos_legend", style={'marginRight': '20px'}),
+                                                                                        ]),
+                                                                                        html.Div(id='genes_circos_chromosome_container', style={'display': 'none'}, children=[
+                                                                                            html.Label("Chromosome:", style={"marginRight": "10px", "fontWeight": "bold"}),
+                                                                                            dcc.Dropdown(id='genes_circos_chromosome', clearable=False, style={"width": "220px"}),
+                                                                                            html.Small(id='genes_circos_mode', style={"color": "grey", "marginLeft": "10px"}),
                                                                                         ]),
                                                                                         html.Div(
                                                                                                     [
@@ -2210,6 +2223,13 @@ html.Div(id='genes-cog-results', style={'display': 'none'}, children=[
                 ]),
                 dcc.Tab(label='Segments (Pangenome graph)', id='tab_segments', style=marker_tab_style,  selected_style=marker_tab_selected_style, className='marker-tab', selected_className='marker-tab--selected', children=[
                     html.Br(),
+                    # chromosome of the reference (shown only if the reference has several chromosomes)
+                    html.Div(id='segments_chromosome_container', style={'display': 'none'}, children=[
+                        html.Label("Chromosome of the reference genome:", style={"marginRight": "10px", "fontWeight": "bold"}),
+                        dcc.Dropdown(id='segments_chromosome', clearable=False, style={"width": "250px"}),
+                        html.Small("Segments (PAV matrix, upset plot, statistics, tables and circos) are computed on this chromosome.",
+                                   style={"color": "grey", "marginLeft": "10px"}),
+                    ]),
 
                      
 
@@ -3894,7 +3914,8 @@ def search_and_highlight_segments(n_search, n_clear, search_value, projets, refe
             matched_node_ids.append(str(nid))
             genes_str, products_str = "", ""
             if not df_genes.empty:
-                ov = df_genes[(df_genes['start'] < end) & (df_genes['end'] > start)]
+                genes_chrom = _genes_on_chromosome(df_genes, row_match.iloc[0].get('Chrom'))
+                ov = genes_chrom[(genes_chrom['start'] < end) & (genes_chrom['end'] > start)]
                 genes_str = ", ".join(ov['PID'].astype(str).tolist())
                 products_str = ", ".join(ov['Product'].astype(str).tolist()) if 'Product' in ov.columns else ""
             table_rows.append({'Node': nid, 'Start': start, 'End': end,
@@ -3917,13 +3938,17 @@ def search_and_highlight_segments(n_search, n_clear, search_value, projets, refe
             ov_nodes = df_node_pos[
                 (df_node_pos['Start'] < g_end) & (df_node_pos['End'] > g_start)
             ]
+            if 'Chrom' in ov_nodes.columns and 'block_id' in gr.index:
+                # positions of the segments are given per chromosome
+                ov_nodes = ov_nodes[ov_nodes['Chrom'].astype(str).map(_chrom_key) == _chrom_key(gr['block_id'])]
             for _, nr in ov_nodes.iterrows():
                 nid = int(nr['Node'])
                 if nid in found_node_ids:
                     continue
                 found_node_ids.add(nid)
                 n_start, n_end = int(nr['Start']), int(nr['End'])
-                ov_all = df_genes[(df_genes['start'] < n_end) & (df_genes['end'] > n_start)]
+                genes_chrom = _genes_on_chromosome(df_genes, nr.get('Chrom'))
+                ov_all = genes_chrom[(genes_chrom['start'] < n_end) & (genes_chrom['end'] > n_start)]
                 genes_str = ", ".join(ov_all['PID'].astype(str).tolist())
                 products_str = ", ".join(ov_all['Product'].astype(str).tolist()) if 'Product' in ov_all.columns else ""
                 matched_node_ids.append(str(nid))
@@ -4163,7 +4188,7 @@ def apply_selection_in_PAV(n_clicks, selected_cell, current_figure, metadata_tab
                       search_type=search_type, search_mode=search_mode, search_combine=search_combine)
 
 
-    return False, fig, [{'label': str(cluster), 'value': str(cluster)}],list_strains,dictionary_selected,"Clusters respecting PAV pattern: "+str(len(dictionary_selected))+ " clusters", dictionary_selected_opposite, "Clusters respecting opposite PAV pattern: "+str(len(dictionary_selected_opposite))+ " clusters", None, current_layout, current_tracks, ["Clusters respecting opposite PAV pattern"],["Clusters respecting PAV pattern"],[reference],fig,empty_figure(), empty_figure()
+    return False, fig, [{'label': str(cluster), 'value': str(cluster)}],list_strains,dictionary_selected,"Clusters respecting PAV pattern: "+str(len(dictionary_selected))+ " clusters", dictionary_selected_opposite, "Clusters respecting opposite PAV pattern: "+str(len(dictionary_selected_opposite))+ " clusters", None, *_genes_circos_display(session, current_layout, current_tracks), ["Clusters respecting opposite PAV pattern"],["Clusters respecting PAV pattern"],[reference],fig,empty_figure(), empty_figure()
 
 ##########################################
 # when clicking in the table of pangenes
@@ -4579,6 +4604,8 @@ def get_node_details(node,pathname,reference,session):
     df_gene_positons[['start', 'end']] = df_gene_positons['Location'].str.split('\.\.', expand=True)
     df_gene_positons['start'] = pd.to_numeric(df_gene_positons['start'], downcast='integer', errors='coerce')
     df_gene_positons['end'] = pd.to_numeric(df_gene_positons['end'], downcast='integer', errors='coerce')
+    if 'Chrom' in mini_df.columns:
+        df_gene_positons = _genes_on_chromosome(df_gene_positons, mini_df['Chrom'].tolist()[0])
 
     query = 'start < ' + str(start_node) + ' and end > ' + str(start_node) + ' or start < ' + str(end_node) + ' and end > ' + str(end_node) + ' or start >= ' + str(start_node) + ' and end <= ' + str(end_node)
     filtered_df_gene_positions = df_gene_positons.query(query)
@@ -4646,6 +4673,9 @@ def get_node_genes_metadata(node, pathname, reference, session):
             else:
                 df_genes['start'] = pd.to_numeric(df_genes['start'], errors='coerce')
                 df_genes['end'] = pd.to_numeric(df_genes['end'], errors='coerce')
+
+            if 'Chrom' in mini_df.columns:
+                df_genes = _genes_on_chromosome(df_genes, mini_df['Chrom'].iloc[0])
 
             # Filter logic: Overlap
             # (Gene Start < Node End) AND (Gene End > Node Start)
@@ -4935,6 +4965,321 @@ def update_pivot(metadata_table,projets,url):
     return [{'label': i, 'value': i} for i in reference_list] , [{'label': i, 'value': i} for i in reference_list]
 
 
+def _filter_vcf_python(vcf_file, samples, out_vcf):
+    """Fallback of plink2 (same filters): selected genomes only, bi-allelic variants, no missing
+    genotype, alternative allele present (maf > 0)."""
+    keep_idx = None
+    nb = 0
+    with open(vcf_file, encoding="utf-8", errors="replace") as fh, open(out_vcf, "w") as out:
+        for line in fh:
+            if line.startswith("##"):
+                out.write(line)
+                continue
+            parts = line.rstrip("\n").split("\t")
+            if line.startswith("#CHROM"):
+                keep_idx = [i for i, name in enumerate(parts) if i >= 9 and name in samples]
+                out.write("\t".join(parts[:9] + [parts[i] for i in keep_idx]) + "\n")
+                continue
+            if keep_idx is None or len(parts) < 10 or "," in parts[4] or parts[4] in (".", "*"):
+                continue
+            gts = [parts[i].split(":", 1)[0] for i in keep_idx]
+            if any("." in g for g in gts):
+                continue
+            alleles = "".join(gts).replace("/", "").replace("|", "")
+            if "1" not in alleles or "0" not in alleles:
+                continue   # monomorphic in the selected genomes
+            out.write("\t".join(parts[:8] + ["GT"] + gts) + "\n")
+            nb += 1
+    return nb
+
+
+def _filter_vcf_of_selected_genomes(vcf_file, samples_file, out_prefix):
+    """<out_prefix>.vcf = variants of the selected genomes used by the tab SNPs (bi-allelic, no missing data).
+    Computed with plink2, reused when neither the VCF nor the selection of genomes have changed
+    (several minutes for the VCF of large eukaryotic pangenomes), Python fallback if plink2 fails."""
+    out_vcf = out_prefix + ".vcf"
+    key_file = out_vcf + ".key"
+    with open(samples_file) as fh:
+        samples = [l.strip() for l in fh if l.strip()]
+    st = os.stat(vcf_file)
+    key = json.dumps({"vcf": os.path.abspath(vcf_file), "size": st.st_size, "mtime": st.st_mtime, "samples": sorted(samples)})
+    try:
+        if os.path.exists(out_vcf) and open(key_file).read() == key:
+            return out_vcf
+    except Exception:
+        pass
+    for f in (out_vcf, key_file):
+        if os.path.exists(f):
+            os.remove(f)
+    cmd_args = [
+        plink2_exe, "--vcf", vcf_file,
+        "--keep", samples_file,
+        "--maf", "0.0001",
+        "--export", "vcf",
+        "--max-alleles", "2",
+        "--min-alleles", "2",
+        "--geno", "0.001",
+        "--out", out_prefix
+    ]
+    t0 = time_module.time()
+    try:
+        res = subprocess.run(cmd_args, capture_output=True, text=True)
+        if res.returncode != 0 or not os.path.exists(out_vcf):
+            logger.warning("plink2 failed on %s (code %s): %s", vcf_file, res.returncode,
+                           ((res.stdout or "") + (res.stderr or ""))[-3000:])
+    except Exception as e:
+        logger.warning("plink2 could not be run (%s): %s", plink2_exe, e)
+    if not os.path.exists(out_vcf):
+        try:
+            nb = _filter_vcf_python(vcf_file, set(samples), out_vcf)
+            logger.warning("VCF filtered without plink2: %d variants kept", nb)
+        except Exception as e:
+            logger.warning("Could not filter %s: %s", vcf_file, e)
+            if os.path.exists(out_vcf):
+                os.remove(out_vcf)
+            return None
+    logger.warning("Filtering of the VCF for the selected genomes: %.1f s", time_module.time() - t0)
+    with open(key_file, "w") as fh:
+        fh.write(key)
+    return out_vcf
+
+
+def _chrom_key(name):
+    """Chromosome name compared without "chr"/"Chr"/"chromosome" prefix, leading zeros and ":start-end"
+    suffix, so that "1", "chr1" and "Chr01" designate the same chromosome (same rule as generateNodePAVfromGFA.pl)."""
+    c = str(name if name is not None else "").strip().lower()
+    c = re.sub(r":\d+-\d+$", "", c)
+    c = re.sub(r"^(chromosome|chrom|chr)[_\-]?", "", c)
+    c = re.sub(r"^0+(?=\d)", "", c)
+    return c
+
+
+def _chrom_sort_key(name):
+    k = _chrom_key(name)
+    return (0, int(k), "") if k.isdigit() else (1, 0, k)
+
+
+def _gfa_chromosomes(gfa_file):
+    """{genome: [chromosome names in the order of the GFA]} from the path names (P lines genome#hap#chrom,
+    W lines). Cached in tmp_dir (one small json per GFA, recomputed when the GFA changes)."""
+    st = os.stat(gfa_file)
+    cache = os.path.join(tmp_dir, re.sub(r"[^A-Za-z0-9_.-]", "_", os.path.abspath(gfa_file))[-150:] + ".chromosomes.json")
+    try:
+        with open(cache) as fh:
+            cached = json.load(fh)
+        if cached.get("size") == st.st_size and cached.get("mtime") == st.st_mtime:
+            return cached["chromosomes"]
+    except Exception:
+        pass
+    chromosomes = {}
+    with open(gfa_file, "rb") as fh:
+        for line in fh:
+            if line[:2] == b"P\t":
+                end = line.find(b"\t", 2)
+                name = line[2:end if end > 0 else None].decode("utf-8", "replace").strip()
+                parts = name.split("#", 2)
+                genome, chrom = parts[0], (parts[2] if len(parts) == 3 else "")
+            elif line[:2] == b"W\t":
+                parts = line[:4096].decode("utf-8", "replace").split("\t")
+                if len(parts) < 4:
+                    continue
+                genome, chrom = parts[1], parts[3]
+            else:
+                continue
+            lst = chromosomes.setdefault(genome, [])
+            if chrom not in lst:
+                lst.append(chrom)
+    try:
+        os.makedirs(tmp_dir, exist_ok=True)
+        with open(cache, "w") as fh:
+            json.dump({"size": st.st_size, "mtime": st.st_mtime, "chromosomes": chromosomes}, fh)
+    except Exception as e:
+        logger.warning("Could not write %s: %s", cache, e)
+    return chromosomes
+
+
+# Circos of the tab Genes: the complete tracks (all genes) are kept on the server
+# (<tmp>/<session>.genes_circos.json) and only the requested view is sent to the browser:
+#   - one chromosome of the reference: genes of this chromosome;
+#   - all chromosomes: genes, or densities of genes per window for large genomes with several chromosomes
+#     (tens of thousands of genes of a few kb on chromosomes of tens of Mb cannot be drawn individually).
+GENES_CIRCOS_DENSITY_MIN_LENGTH = 20_000_000   # bp, total length of the reference
+GENES_CIRCOS_DENSITY_MIN_ITEMS = 20000         # genes in a track
+GENES_CIRCOS_NB_WINDOWS = 300                  # windows over the whole genome in density mode
+
+
+def _genes_circos_file(session):
+    return tmp_dir + "/" + str(session) + ".genes_circos.json"
+
+
+def _load_genes_circos_state(session):
+    try:
+        with open(_genes_circos_file(session)) as fh:
+            return json.load(fh)
+    except Exception:
+        return {}
+
+
+def _is_display(items):
+    return bool(items) and isinstance(items[0], dict) and bool(items[0].get("_display"))
+
+
+def _genes_circos_display(session, layout, tracks, chromosome=None):
+    """(layout, tracks) to send to the Circos of genes. layout / tracks are those built by a callback:
+    tracks (or layout) already transformed for the display (marked with "_display") are replaced by
+    the complete version kept on the server, the others become the new complete version.
+    layout=None: layout unchanged. chromosome=None: chromosome previously chosen."""
+    if not session or tracks is None:
+        return layout, tracks
+    state = _load_genes_circos_state(session)
+    full_layout = state.get("layout") or []
+    if layout is not None and not _is_display(layout):
+        full_layout = [{k: v for k, v in b.items() if k != "_display"} for b in layout]
+    full_tracks = state.get("tracks") or []
+    full_tracks = (full_tracks + [None] * len(tracks))[:len(tracks)]
+    for i, t in enumerate(tracks):
+        data = t.get("data") or []
+        if _is_display(data) and full_tracks[i] is not None:
+            continue
+        full_tracks[i] = {"type": t.get("type", "HIGHLIGHT"), "config": t.get("config"),
+                          "data": [] if _is_display(data) else data}
+    if chromosome is None:
+        chromosome = state.get("chromosome", "all")
+    ids = [str(b.get("id")) for b in full_layout]
+    if chromosome != "all" and chromosome not in ids:
+        chromosome = "all"
+    blocks = sorted(full_layout, key=lambda b: _chrom_sort_key(b.get("id")))
+
+    def mark(items):
+        return [dict(item, _display=True) for item in items]
+
+    total = sum(int(float(b.get("len") or 0)) for b in blocks)
+    n_items = max([len(t["data"]) for t in full_tracks if t] + [0])
+    density = (chromosome == "all" and len(blocks) > 1
+               and (total > GENES_CIRCOS_DENSITY_MIN_LENGTH or n_items > GENES_CIRCOS_DENSITY_MIN_ITEMS))
+    window = max(1000, int(total / GENES_CIRCOS_NB_WINDOWS)) if density else None
+
+    if chromosome == "all":
+        disp_layout = mark(blocks)
+    else:
+        disp_layout = mark([b for b in blocks if str(b.get("id")) == chromosome])
+    disp_tracks = []
+    for t in full_tracks:
+        if t is None:
+            disp_tracks.append({"type": "HIGHLIGHT", "data": [], "config": {}})
+            continue
+        cfg = dict(t.get("config") or {})
+        if density:
+            counts = {}
+            for item in t["data"]:
+                try:
+                    key = (str(item.get("block_id")), int(float(item.get("start"))) // window)
+                except (TypeError, ValueError):
+                    continue
+                counts[key] = counts.get(key, 0) + 1
+            data = []
+            for b in blocks:
+                length = int(float(b.get("len") or 0))
+                for w in range((length + window - 1) // window):
+                    data.append({"block_id": str(b.get("id")), "start": w * window,
+                                 "end": min((w + 1) * window, length), "value": counts.get((str(b.get("id")), w), 0)})
+            cfg = {"innerRadius": cfg.get("innerRadius"), "outerRadius": cfg.get("outerRadius"),
+                   "color": cfg.get("color"), "tooltipContent": {"name": "value"}}
+            disp_tracks.append({"type": "HISTOGRAM", "data": mark(data), "config": cfg})
+        else:
+            items = t["data"] if chromosome == "all" else [i for i in t["data"] if str(i.get("block_id")) == chromosome]
+            if not items and disp_layout:
+                # invisible element: keeps the mark of a displayed track
+                items = [{"block_id": str(disp_layout[0]["id"]), "start": 0, "end": 0, "name": ""}]
+            disp_tracks.append({"type": t.get("type", "HIGHLIGHT"), "data": mark(items), "config": cfg})
+    try:
+        with open(_genes_circos_file(session), "w") as fh:
+            json.dump({"layout": full_layout, "tracks": full_tracks, "chromosome": chromosome,
+                       "show": len(blocks) > 1, "density": density, "window": window,
+                       "chromosomes": [str(b.get("id")) for b in blocks]}, fh)
+    except Exception as e:
+        logger.warning("Could not save the circos of genes: %s", e)
+    return disp_layout, disp_tracks
+
+
+# above this size, only one chromosome is analysed by default in the tab "Segments" (computing time)
+SEGMENTS_ALL_CHROMOSOMES_MAX_GFA_MB = 300
+
+
+def _segments_chromosome_choice(gfa_file, reference, requested=None):
+    """(dropdown options, chromosome to analyse, show the dropdown) for the tab "Segments".
+    The dropdown is only shown if the reference has several chromosomes; "all" = all chromosomes,
+    proposed by default for small graphs only."""
+    try:
+        chroms = _gfa_chromosomes(gfa_file).get(str(reference), [])
+    except Exception as e:
+        logger.warning("Could not list the chromosomes of %s in %s: %s", reference, gfa_file, e)
+        chroms = []
+    chroms = sorted([c for c in chroms if c], key=_chrom_sort_key)
+    if len(chroms) < 2:
+        return [], "all", False
+    options = [{"label": "All chromosomes", "value": "all"}] + [{"label": c, "value": c} for c in chroms]
+    if requested == "all" or requested in chroms:
+        return options, requested, True
+    small = os.path.getsize(gfa_file) <= SEGMENTS_ALL_CHROMOSOMES_MAX_GFA_MB * 1024 * 1024
+    return options, ("all" if small else chroms[0]), True
+
+
+def _segments_choice_file(session, reference):
+    return tmp_dir + "/" + str(session) + "." + str(reference) + ".segments.chromosome.json"
+
+
+def _save_segments_chromosome_choice(session, reference, options, chromosome, show, genomes):
+    try:
+        with open(_segments_choice_file(session, reference), "w") as fh:
+            json.dump({"options": options, "value": chromosome, "show": bool(show), "genomes": list(genomes)}, fh)
+    except Exception as e:
+        logger.warning("Could not save the chromosome choice of the segments: %s", e)
+
+
+def _load_segments_chromosome_choice(session, reference):
+    try:
+        with open(_segments_choice_file(session, reference)) as fh:
+            return json.load(fh)
+    except Exception:
+        return None
+
+
+def _genes_on_chromosome(df_genes, chrom):
+    """Genes of a .ptt table located on the chromosome of a segment (positions of segments are given
+    per chromosome). Unchanged if the chromosome is unknown or if the .ptt has a single block_id."""
+    if df_genes is None or df_genes.empty or not chrom or str(chrom) == "nan" or "block_id" not in df_genes.columns:
+        return df_genes
+    keys = df_genes["block_id"].astype(str).map(_chrom_key)
+    selected = df_genes[keys == _chrom_key(chrom)]
+    if selected.empty and keys.nunique() <= 1:
+        return df_genes
+    return selected
+
+
+PANGENOME_SOFTWARE_FILE = "pangenome_software.json"
+PANGENOME_SOFTWARE_LABELS = {"panacota": "PanACoTA", "orthofinder": "OrthoFinder", "pggb": "PGGB (PanGenome Graph Builder)"}
+
+
+def read_pangenome_software(project_dir):
+    """Name of the pan-genome software used for the project, read from <project_dir>/pangenome_software.json
+    (written by submit_genomes.py at submission). Returns None if the file is absent or unreadable,
+    so that nothing is displayed for the older projects."""
+    try:
+        info_file = os.path.join(str(project_dir), PANGENOME_SOFTWARE_FILE)
+        if not os.path.isfile(info_file):
+            return None
+        with open(info_file, encoding="utf-8") as fh:
+            info = json.load(fh)
+        code = str(info.get("software", "")).strip().lower()
+        if not code:
+            return None
+        return PANGENOME_SOFTWARE_LABELS.get(code, str(info.get("software_name") or code))
+    except Exception as e:
+        logger.warning("Could not read the pan-genome software of %s: %s", project_dir, e)
+        return None
+
+
 def genome_assembly_stats(project_dir, strains):
     """{strain: (number of sequences, total length in bp)} read from the GenBank files of the project
     (original .gbff.gz if available, else .gb, else .gff sequence-region lines / max coordinates).
@@ -5054,6 +5399,247 @@ def choose_reference_genome(options, cell_changed, selected_rows, row_data, curr
 
 
 # Placeholder callback to trigger (heavy) graph update — you can replace body with original update_graph function
+def _build_segments_outputs(directory, session, reference, list_sp2, specific_to, chromosome=None):
+    """Segments of the pangenome graph (tab "Segments"): runs generateNodePAVfromGFA.pl on the selected
+    chromosome of the reference and builds the PAV matrix and upset plot of segments."""
+    tab_style_segments = { 'display' : 'none'}
+    node_names = []   # populated below if GFA file is present
+    gfa_file = directory+"/pangenome.gfa"
+    graph_gfa = go.Figure()
+    graph_gfa2 = go.Figure()
+    upset_plot_segments = None
+    nb_segments = 0
+    nb_links = 0
+    if os.path.exists(gfa_file) and os.path.getsize(gfa_file) > 0:
+
+        tab_style_segments = marker_tab_style  
+        
+        # chromosome of the reference to analyse (choice shown only if the reference has several chromosomes)
+        options, chromosome, show = _segments_chromosome_choice(gfa_file, reference, chromosome)
+        _save_segments_chromosome_choice(session, reference, options, chromosome, show, list_sp2)
+        cmd_args = [
+            "perl", "generateNodePAVfromGFA.pl",
+            f"{directory}/pangenome.gfa",
+            str(reference),
+            f"{tmp_dir}/{session}.{reference}.segments",
+            ",".join(list_sp2),
+            "" if chromosome == "all" else str(chromosome)
+        ]
+        dprint(cmd_args)
+        _t0 = time_module.time()
+        res = subprocess.run(cmd_args, capture_output=True, text=True)
+        logger.warning("generateNodePAVfromGFA.pl (chromosome %s): %.1f s", chromosome or "all", time_module.time() - _t0)
+        if res.returncode != 0:
+            logger.warning("generateNodePAVfromGFA.pl failed: %s", (res.stderr or "")[-2000:])
+
+        with open(tmp_dir +"/"+str(session) + "." + str(reference)+".segments.stats.txt",'r') as file:
+            for line in file:
+                infos = line.split(",")
+                nb_segments = infos[0]
+                nb_links = infos[1]
+
+
+        x_segments = []
+        y_segments = []
+        dict_segments_x = {}
+        dict_segments_y = {}
+        with open(tmp_dir +"/"+str(session) + "." + str(reference)+".segments.segments_x.txt",'r') as file:
+            for line in file:
+                text = line.strip()
+                text2 = text.rstrip(text[-1])
+                infos = text2.split("###")
+                dict_segments_x[infos[0]] = infos[1]
+
+
+        with open(tmp_dir +"/"+str(session) + "." +str(reference)+".segments.segments_y.txt",'r') as file:
+            for line in file:
+                text = line.strip()
+                text2 = text.rstrip(text[-1])
+                infos = text2.split("###")
+                dict_segments_y[infos[0]] = infos[1]
+
+
+        #x_segments = [0,10,None,20,30,None,40,50,None]
+        #y_segments = [2,2,None,6,6,None,80,80,None]
+
+
+        for key in dict_segments_x.keys():
+            if key in dict_segments_y:
+                sample = key
+                x_segments = dict_segments_x[key].split(",")
+                for i in range(0, len(x_segments)):
+                    if x_segments[i] != 'None':
+                        x_segments[i] = int(x_segments[i])
+                    else:
+                        x_segments[i] = None
+
+                y_segments = dict_segments_y[key].split(",")
+                for i in range(0, len(y_segments)):
+                    if y_segments[i] != 'None':
+                        y_segments[i] = int(y_segments[i])
+                    else:
+                        y_segments[i] = None
+
+                x_segments3 = np.array(x_segments)
+                x_segments = x_segments3 
+                y_segments3 = np.array(y_segments)
+                y_segments = y_segments3 
+
+
+                graph_gfa.add_trace(go.Scatter(
+                    x=x_segments,
+                    y=y_segments,
+                    mode='lines',
+                    name=key,
+                    line=dict(width=25),
+                    #hoverinfo='skip'
+                ))
+
+        scoary_table2 = []
+        scoary_output_file2 = tmp_dir + "/" + str(session) + ".scoary_results2.txt"
+        if specific_to is not None and len(specific_to) > 0:
+
+            dprint("TO BE MOVED")
+            # with open(tmp_dir + "/" + str(session) + ".scoary_input2.csv", "a") as i:
+            #     df_for_scoary = pd.read_csv(tmp_dir + "/" + str(session) + "." + str(reference) + ".segments.node_pav.tsv",sep='\t')
+            #     col_position = df_for_scoary.columns.get_loc("Node") + 1
+            #     df_for_scoary.insert(col_position, "Non-unique Gene name", None)
+            #     df_for_scoary.insert(col_position + 1, "Annotation", None)
+            #     df_for_scoary.insert(col_position + 2, "No. isolates", None)
+            #     df_for_scoary.insert(col_position + 3, "No. sequences", None)
+            #     df_for_scoary.insert(col_position + 4, "Avg sequences per isolate", None)
+            #     df_for_scoary.insert(col_position + 5, "Genome Fragment", None)
+            #     df_for_scoary.insert(col_position + 6, "Order within Fragment", None)
+            #     df_for_scoary.insert(col_position + 7, "Accessory Fragment", None)
+            #     df_for_scoary.insert(col_position + 8, "Accessory Order with Fragment", None)
+            #     df_for_scoary.insert(col_position + 9, "QC", None)
+            #     df_for_scoary.insert(col_position + 10, "Min group size nuc", None)
+            #     df_for_scoary.insert(col_position + 11, "Max group size nuc", None)
+            #     df_for_scoary.insert(col_position + 12, "Avg group size nuc", None)
+            #     df_for_scoary.rename(columns={'ClutserID': 'Gene'}, inplace=True)
+            #     df_for_scoary.to_csv(tmp_dir + "/" + str(session) + ".scoary_input2.csv",index=False)
+
+            # cmd_args = [
+            #     scoary_exe,
+            #     "-g", f"{tmp_dir}/{session}.scoary_input2.csv",
+            #     "-t", f"{tmp_dir}/{session}.traits.csv",
+            #     "-o", f"{tmp_dir}/{session}_scoary_output2"
+            # ]
+            # subprocess.run(cmd_args, capture_output=True)
+
+            # src_pattern = f"{tmp_dir}/{session}_scoary_output2/*results.csv"
+            # src_files = glob.glob(src_pattern)
+            # if src_files:
+            #     dst = f"{tmp_dir}/{session}.scoary_results2.txt"
+            #     shutil.copy(src_files[0], dst)
+
+            # #merged_with_positions_scoary = pd.DataFrame(columns=["Gene","Naive_p","Bonferroni_p","Odds_ratio","log_pval","start"])
+            # df_scoary_results2 = pd.DataFrame(columns=["Gene","Naive_p","Bonferroni_p","Odds_ratio"])
+
+            # if os.path.exists(scoary_output_file2):
+
+            #     df_scoary_results2 = pd.read_csv(scoary_output_file2)
+
+            #     #merged_with_positions_scoary = pd.merge(df_scoary_results, merged_with_positions, left_on='Gene', right_on='name')
+
+            #     #merged_with_positions_scoary["log_pval"] = -np.log10(merged_with_positions_scoary["fisher_p"])
+            #     df_scoary_results2["log_pval"] = -np.log10(df_scoary_results2["Naive_p"])
+
+            # scoary_table2 = df_scoary_results2.to_dict('records')
+
+        df_pav_node = pd.read_csv(tmp_dir +"/"+str(session) + "." + str(reference) + ".segments.node_pav.tsv", sep="\t")
+        list_strains = df_pav_node.columns.tolist()
+        list_strains.remove("Node")
+        node_names = df_pav_node["Node"].astype(str).tolist()
+        #df_pav_node = df_pav_node[list_strains]
+        z_original = pd.DataFrame(columns=[])
+        if not df_pav_node.empty:
+            transposed_df_pav_node = df_pav_node[list_strains].transpose()
+            df_ordered = transposed_df_pav_node.loc[list_sp2]
+            z_original = df_ordered.values
+
+        # Transformation symlog
+        z_symlog = np.sign(z_original) * np.log10(np.abs(z_original) + 1) 
+
+        if specific_to is not None and len(specific_to) > 0 and os.path.exists(scoary_output_file2):
+
+            df_scoary_results2 = pd.read_csv(scoary_output_file2)
+            df_scoary_results2["log_pval"] = -np.log10(df_scoary_results2["Naive_p"])
+            #df_pav_node = pd.read_csv(tmp_dir +"/"+str(session) + "." + str(reference) + ".segments.node_pav.tsv", sep="\t")
+            merged_with_positions_scoary2 = pd.merge(df_scoary_results2, df_pav_node, left_on='Node', right_on='Node', how='right')
+            pvalues_list2 = merged_with_positions_scoary2['log_pval'].tolist()
+            graph_gfa2 = make_subplots(
+                rows=2,
+                cols=1,
+                shared_xaxes=True,
+                row_heights=[0.5, 0.5], 
+                vertical_spacing=0.05
+            )
+            # Heatmap
+            graph_gfa2.add_trace(
+                go.Heatmap(
+                        z=z_symlog,
+                        x=node_names,
+			y=list_sp2,
+                        colorscale='RdBu',
+                        zmid=0,
+                        customdata=z_original,
+                        hovertemplate='x: %{x}<br>y: %{y}<br>valeur: %{z}<extra></extra>',
+                        hoverongaps = False),
+                row=1,
+                col=1
+            )
+            # Scatter
+            graph_gfa2.add_trace(
+                go.Scatter(
+                    
+                    x=node_names,
+                    y=pvalues_list2,
+                    mode="markers",
+                    #hover_data=["Gene","log_pval"],
+                    marker=dict(size=5, color='MediumPurple')
+                ),
+                row=2,
+                col=1
+            )
+            graph_gfa2.update_yaxes(title_text="-log10(pvalues)", row=2, col=1)
+            graph_gfa2.update_yaxes(tickmode="linear", row=1, col=1)
+            graph_gfa2.update_layout(height=900)
+            graph_gfa2.update_layout(title='Presence/absence matrix of segments in the pangenome graph. <br>Segments are ordered according to their position in the reference genome. The color scale is symlog transformed (base 10) of the segment size. <br>Pan-GWAS results are shown below the PAV matrix.')
+
+        else:
+
+            graph_gfa2 = go.Figure(data=go.Heatmap(
+                    z=z_symlog,
+                    x=node_names,
+                    y=list_sp2,
+                    colorscale='RdBu',
+                    zmid=0,
+                    showscale=True,
+                    customdata=z_original,
+                    hovertemplate='x: %{x}<br>y: %{y}<br>valeur: %{z}<extra></extra>',
+                    hoverongaps = False))
+            graph_gfa2.update_yaxes(autorange="reversed",tickmode="linear")
+            graph_gfa2.update_layout(
+                title='Presence/absence matrix of segments in the pangenome graph. <br>Segments are ordered according to their position in the reference genome. The color scale is symlog transformed (base 10) of the segment size.',
+            )
+
+
+        df_upset_segments = pd.read_csv(f"{tmp_dir}/{session}.{reference}.segments.node_pav.binary.csv",index_col=0)
+        upset_plot_segments = build_upset_plot(df_upset_segments, 'Upset plot of segments/nodes across genomes (only top 30 intersections are displayed)','Segments')
+        
+	    #graph_gfa2.update_layout(width=600,margin=dict(r=10))
+            #graph_gfa2.update_yaxes(tickmode="linear")
+
+        
+    
+    
+
+
+
+    return tab_style_segments, node_names, graph_gfa2, upset_plot_segments, nb_segments, nb_links
+
+
 @app.callback(
         
     Output("update-status", "children"),
@@ -5145,11 +5731,12 @@ def choose_reference_genome(options, cell_changed, selected_rows, row_data, curr
     State('pav_search_type','value'),
     State('pav_search_mode','value'),
     State('pav_search_combine','value'),
+    State('segments_chromosome','value'),
 
     background=True,
     prevent_initial_call=True
 )
-def trigger_heavy_update(reference,ordering,colorizing,colorizing_labels,proj_title,url,n_clicks,specific_to,cluster_search,bedfile,metadata_table,current_layout,current_tracks,chromosome, minimal_size_block, search_type='keyword', search_mode='highlight', search_combine='or'):
+def trigger_heavy_update(reference,ordering,colorizing,colorizing_labels,proj_title,url,n_clicks,specific_to,cluster_search,bedfile,metadata_table,current_layout,current_tracks,chromosome, minimal_size_block, search_type='keyword', search_mode='highlight', search_combine='or', segments_chromosome=None):
     if not proj_title:
         return "No project."
     row = query_db("SELECT path FROM projects WHERE title = ?", (proj_title,), one=True)
@@ -6143,17 +6730,8 @@ def trigger_heavy_update(reference,ordering,colorizing,colorizing_labels,proj_ti
         #################################################################
         
 
-        cmd_args = [
-            plink2_exe, "--vcf", vcf_file,
-            "--keep", f"{tmp_dir}/{session}.selected_genomes.txt",
-            "--maf", "0.0001",
-            "--export", "vcf",
-            "--max-alleles", "2",
-            "--min-alleles", "2",
-            "--geno", "0.001",
-            "--out", f"{tmp_dir}/{session}.selected_genomes"
-        ]
-        subprocess.run(cmd_args, capture_output=True)
+        _filter_vcf_of_selected_genomes(vcf_file, f"{tmp_dir}/{session}.selected_genomes.txt",
+                                        f"{tmp_dir}/{session}.selected_genomes")
 
     if os.path.exists(f"{tmp_dir}/{session}.selected_genomes.vcf"):
 
@@ -6229,231 +6807,8 @@ def trigger_heavy_update(reference,ordering,colorizing,colorizing_labels,proj_ti
     #############################################################################################
     # GFA viewer
     #############################################################################################
-    tab_style_segments = { 'display' : 'none'}
-    node_names = []   # populated below if GFA file is present
-    gfa_file = directory+"/pangenome.gfa"
-    graph_gfa = go.Figure()
-    graph_gfa2 = go.Figure()
-    upset_plot_segments = None
-    nb_segments = 0
-    nb_links = 0
-    if os.path.exists(gfa_file) and os.path.getsize(gfa_file) > 0:
-
-        tab_style_segments = marker_tab_style  
-        
-        cmd_args = [
-            "perl", "generateNodePAVfromGFA.pl",
-            f"{directory}/pangenome.gfa",
-            str(reference),
-            f"{tmp_dir}/{session}.{reference}.segments",
-            ",".join(list_sp2)
-        ]
-        dprint(cmd_args)
-        subprocess.run(cmd_args, capture_output=True)
-
-        with open(tmp_dir +"/"+str(session) + "." + str(reference)+".segments.stats.txt",'r') as file:
-            for line in file:
-                infos = line.split(",")
-                nb_segments = infos[0]
-                nb_links = infos[1]
-
-
-        x_segments = []
-        y_segments = []
-        dict_segments_x = {}
-        dict_segments_y = {}
-        with open(tmp_dir +"/"+str(session) + "." + str(reference)+".segments.segments_x.txt",'r') as file:
-            for line in file:
-                text = line.strip()
-                text2 = text.rstrip(text[-1])
-                infos = text2.split("###")
-                dict_segments_x[infos[0]] = infos[1]
-
-
-        with open(tmp_dir +"/"+str(session) + "." +str(reference)+".segments.segments_y.txt",'r') as file:
-            for line in file:
-                text = line.strip()
-                text2 = text.rstrip(text[-1])
-                infos = text2.split("###")
-                dict_segments_y[infos[0]] = infos[1]
-
-
-        #x_segments = [0,10,None,20,30,None,40,50,None]
-        #y_segments = [2,2,None,6,6,None,80,80,None]
-
-
-        for key in dict_segments_x.keys():
-            if key in dict_segments_y:
-                sample = key
-                x_segments = dict_segments_x[key].split(",")
-                for i in range(0, len(x_segments)):
-                    if x_segments[i] != 'None':
-                        x_segments[i] = int(x_segments[i])
-                    else:
-                        x_segments[i] = None
-
-                y_segments = dict_segments_y[key].split(",")
-                for i in range(0, len(y_segments)):
-                    if y_segments[i] != 'None':
-                        y_segments[i] = int(y_segments[i])
-                    else:
-                        y_segments[i] = None
-
-                x_segments3 = np.array(x_segments)
-                x_segments = x_segments3 
-                y_segments3 = np.array(y_segments)
-                y_segments = y_segments3 
-
-
-                graph_gfa.add_trace(go.Scatter(
-                    x=x_segments,
-                    y=y_segments,
-                    mode='lines',
-                    name=key,
-                    line=dict(width=25),
-                    #hoverinfo='skip'
-                ))
-
-        scoary_table2 = []
-        scoary_output_file2 = tmp_dir + "/" + str(session) + ".scoary_results2.txt"
-        if specific_to is not None and len(specific_to) > 0:
-
-            dprint("TO BE MOVED")
-            # with open(tmp_dir + "/" + str(session) + ".scoary_input2.csv", "a") as i:
-            #     df_for_scoary = pd.read_csv(tmp_dir + "/" + str(session) + "." + str(reference) + ".segments.node_pav.tsv",sep='\t')
-            #     col_position = df_for_scoary.columns.get_loc("Node") + 1
-            #     df_for_scoary.insert(col_position, "Non-unique Gene name", None)
-            #     df_for_scoary.insert(col_position + 1, "Annotation", None)
-            #     df_for_scoary.insert(col_position + 2, "No. isolates", None)
-            #     df_for_scoary.insert(col_position + 3, "No. sequences", None)
-            #     df_for_scoary.insert(col_position + 4, "Avg sequences per isolate", None)
-            #     df_for_scoary.insert(col_position + 5, "Genome Fragment", None)
-            #     df_for_scoary.insert(col_position + 6, "Order within Fragment", None)
-            #     df_for_scoary.insert(col_position + 7, "Accessory Fragment", None)
-            #     df_for_scoary.insert(col_position + 8, "Accessory Order with Fragment", None)
-            #     df_for_scoary.insert(col_position + 9, "QC", None)
-            #     df_for_scoary.insert(col_position + 10, "Min group size nuc", None)
-            #     df_for_scoary.insert(col_position + 11, "Max group size nuc", None)
-            #     df_for_scoary.insert(col_position + 12, "Avg group size nuc", None)
-            #     df_for_scoary.rename(columns={'ClutserID': 'Gene'}, inplace=True)
-            #     df_for_scoary.to_csv(tmp_dir + "/" + str(session) + ".scoary_input2.csv",index=False)
-
-            # cmd_args = [
-            #     scoary_exe,
-            #     "-g", f"{tmp_dir}/{session}.scoary_input2.csv",
-            #     "-t", f"{tmp_dir}/{session}.traits.csv",
-            #     "-o", f"{tmp_dir}/{session}_scoary_output2"
-            # ]
-            # subprocess.run(cmd_args, capture_output=True)
-
-            # src_pattern = f"{tmp_dir}/{session}_scoary_output2/*results.csv"
-            # src_files = glob.glob(src_pattern)
-            # if src_files:
-            #     dst = f"{tmp_dir}/{session}.scoary_results2.txt"
-            #     shutil.copy(src_files[0], dst)
-
-            # #merged_with_positions_scoary = pd.DataFrame(columns=["Gene","Naive_p","Bonferroni_p","Odds_ratio","log_pval","start"])
-            # df_scoary_results2 = pd.DataFrame(columns=["Gene","Naive_p","Bonferroni_p","Odds_ratio"])
-
-            # if os.path.exists(scoary_output_file2):
-
-            #     df_scoary_results2 = pd.read_csv(scoary_output_file2)
-
-            #     #merged_with_positions_scoary = pd.merge(df_scoary_results, merged_with_positions, left_on='Gene', right_on='name')
-
-            #     #merged_with_positions_scoary["log_pval"] = -np.log10(merged_with_positions_scoary["fisher_p"])
-            #     df_scoary_results2["log_pval"] = -np.log10(df_scoary_results2["Naive_p"])
-
-            # scoary_table2 = df_scoary_results2.to_dict('records')
-
-        df_pav_node = pd.read_csv(tmp_dir +"/"+str(session) + "." + str(reference) + ".segments.node_pav.tsv", sep="\t")
-        list_strains = df_pav_node.columns.tolist()
-        list_strains.remove("Node")
-        node_names = df_pav_node["Node"].astype(str).tolist()
-        #df_pav_node = df_pav_node[list_strains]
-        z_original = pd.DataFrame(columns=[])
-        if not df_pav_node.empty:
-            transposed_df_pav_node = df_pav_node[list_strains].transpose()
-            df_ordered = transposed_df_pav_node.loc[list_sp2]
-            z_original = df_ordered.values
-
-        # Transformation symlog
-        z_symlog = np.sign(z_original) * np.log10(np.abs(z_original) + 1) 
-
-        if specific_to is not None and len(specific_to) > 0 and os.path.exists(scoary_output_file2):
-
-            df_scoary_results2 = pd.read_csv(scoary_output_file2)
-            df_scoary_results2["log_pval"] = -np.log10(df_scoary_results2["Naive_p"])
-            #df_pav_node = pd.read_csv(tmp_dir +"/"+str(session) + "." + str(reference) + ".segments.node_pav.tsv", sep="\t")
-            merged_with_positions_scoary2 = pd.merge(df_scoary_results2, df_pav_node, left_on='Node', right_on='Node', how='right')
-            pvalues_list2 = merged_with_positions_scoary2['log_pval'].tolist()
-            graph_gfa2 = make_subplots(
-                rows=2,
-                cols=1,
-                shared_xaxes=True,
-                row_heights=[0.5, 0.5], 
-                vertical_spacing=0.05
-            )
-            # Heatmap
-            graph_gfa2.add_trace(
-                go.Heatmap(
-                        z=z_symlog,
-                        x=node_names,
-			y=list_sp2,
-                        colorscale='RdBu',
-                        zmid=0,
-                        customdata=z_original,
-                        hovertemplate='x: %{x}<br>y: %{y}<br>valeur: %{z}<extra></extra>',
-                        hoverongaps = False),
-                row=1,
-                col=1
-            )
-            # Scatter
-            graph_gfa2.add_trace(
-                go.Scatter(
-                    
-                    x=node_names,
-                    y=pvalues_list2,
-                    mode="markers",
-                    #hover_data=["Gene","log_pval"],
-                    marker=dict(size=5, color='MediumPurple')
-                ),
-                row=2,
-                col=1
-            )
-            graph_gfa2.update_yaxes(title_text="-log10(pvalues)", row=2, col=1)
-            graph_gfa2.update_yaxes(tickmode="linear", row=1, col=1)
-            graph_gfa2.update_layout(height=900)
-            graph_gfa2.update_layout(title='Presence/absence matrix of segments in the pangenome graph. <br>Segments are ordered according to their position in the reference genome. The color scale is symlog transformed (base 10) of the segment size. <br>Pan-GWAS results are shown below the PAV matrix.')
-
-        else:
-
-            graph_gfa2 = go.Figure(data=go.Heatmap(
-                    z=z_symlog,
-                    x=node_names,
-                    y=list_sp2,
-                    colorscale='RdBu',
-                    zmid=0,
-                    showscale=True,
-                    customdata=z_original,
-                    hovertemplate='x: %{x}<br>y: %{y}<br>valeur: %{z}<extra></extra>',
-                    hoverongaps = False))
-            graph_gfa2.update_yaxes(autorange="reversed",tickmode="linear")
-            graph_gfa2.update_layout(
-                title='Presence/absence matrix of segments in the pangenome graph. <br>Segments are ordered according to their position in the reference genome. The color scale is symlog transformed (base 10) of the segment size.',
-            )
-
-
-        df_upset_segments = pd.read_csv(f"{tmp_dir}/{session}.{reference}.segments.node_pav.binary.csv",index_col=0)
-        upset_plot_segments = build_upset_plot(df_upset_segments, 'Upset plot of segments/nodes across genomes (only top 30 intersections are displayed)','Segments')
-        
-	    #graph_gfa2.update_layout(width=600,margin=dict(r=10))
-            #graph_gfa2.update_yaxes(tickmode="linear")
-
-        
-    
-    
-
+    tab_style_segments, node_names, graph_gfa2, upset_plot_segments, nb_segments, nb_links = _build_segments_outputs(
+        directory, session, reference, list_sp2, specific_to, segments_chromosome)
 
     dprint("ok5")
     
@@ -6498,7 +6853,7 @@ def trigger_heavy_update(reference,ordering,colorizing,colorizing_labels,proj_ti
     nb_genomes = str(len(list_sp2))
     
     dprint("ok6")
-    return "",nb_genomes, str(nb_pangenes),str(nb_coregenes), str(nb_specific_genes),nb_genomes,nb_segments,nb_links,nb_of_vntr,nb_genomes,nb_of_snps,nb_genomes,fig,upset_plot,table_pangenes,columnDefs3,table_cluster1,columnDefs3,table_cluster2,columnDefs3,fig_ANI,fig_gene,fig_pie,fig_COG2,fig_modules,fig_pathways,fig_rarefaction,current_layout,current_tracks,reference, graph_macrosynteny, clinker, mlva_table, graph_mlva, fig_scatter, "", "", {'display': 'block'}, fig_VCF, fig_snmf, fig_cross_entropy, graph_gfa2, node_names, '', tab_style_segments, tab_style_repeats, tab_style_snps, tab_style_ani,tab_style_defense, session,list_metadata_columns + ['Population as defined by sNMF'],list_metadata_columns + ['Population as defined by sNMF'],list_metadata_columns + ['HierarchicalClustering'], empty_figure(),empty_figure(),nb_of_clusters,nb_of_selected_clusters,nb_of_selected_clusters2,circos_legend,circos_legend2, pcoa, table_clustering_assignation,upset_plot_segments,fig_defense
+    return "",nb_genomes, str(nb_pangenes),str(nb_coregenes), str(nb_specific_genes),nb_genomes,nb_segments,nb_links,nb_of_vntr,nb_genomes,nb_of_snps,nb_genomes,fig,upset_plot,table_pangenes,columnDefs3,table_cluster1,columnDefs3,table_cluster2,columnDefs3,fig_ANI,fig_gene,fig_pie,fig_COG2,fig_modules,fig_pathways,fig_rarefaction,*_genes_circos_display(session, current_layout, current_tracks),reference, graph_macrosynteny, clinker, mlva_table, graph_mlva, fig_scatter, "", "", {'display': 'block'}, fig_VCF, fig_snmf, fig_cross_entropy, graph_gfa2, node_names, '', tab_style_segments, tab_style_repeats, tab_style_snps, tab_style_ani,tab_style_defense, session,list_metadata_columns + ['Population as defined by sNMF'],list_metadata_columns + ['Population as defined by sNMF'],list_metadata_columns + ['HierarchicalClustering'], empty_figure(),empty_figure(),nb_of_clusters,nb_of_selected_clusters,nb_of_selected_clusters2,circos_legend,circos_legend2, pcoa, table_clustering_assignation,upset_plot_segments,fig_defense
 
 ############################################
 # Disable button during loading
@@ -7382,7 +7737,40 @@ def _pav_search_regions(session, regions_text, messages):
 
 
 def _pav_search_clusters(directory, session, search_type, terms_text, regions_text, combine='or'):
-    """Returns (set of cluster IDs or None if no search requested, list of messages)."""
+    """Returns (set of cluster IDs or None if no search requested, list of messages).
+    Cached: the session files are written once per session (new uuid at each full update)."""
+    ids, messages = _pav_search_clusters_cached(str(directory), str(session), str(search_type), terms_text or '', regions_text or '', str(combine))
+    return (set(ids) if ids is not None else None), list(messages)
+
+
+@lru_cache(maxsize=32)
+def _pav_search_clusters_cached(directory, session, search_type, terms_text, regions_text, combine):
+    ids, messages = _pav_search_clusters_uncached(directory, session, search_type, terms_text, regions_text, combine)
+    return (frozenset(ids) if ids is not None else None), tuple(messages)
+
+
+def _pav_recluster_subset(df_pav, samples, cluster_names, max_clusters=5000):
+    """Hierarchical clustering (average linkage, Hamming distance on presence/absence) of the
+    filtered clusters (columns of the heatmap) and of the genomes (rows), restricted to the subset.
+    Returns (df_pav reordered, samples reordered, cluster_names reordered, message)."""
+    from scipy.cluster.hierarchy import linkage, leaves_list
+    msg = ""
+    binary = (df_pav[samples].fillna(0).values > 0).astype(np.uint8)   # rows = clusters, cols = genomes
+    row_order = list(range(binary.shape[0]))
+    if 2 < binary.shape[0] <= max_clusters:
+        row_order = leaves_list(linkage(binary, method='average', metric='hamming')).tolist()
+    elif binary.shape[0] > max_clusters:
+        msg = f"Clusters not re-clustered (more than {max_clusters}); genomes re-clustered only."
+    col_order = list(range(binary.shape[1]))
+    if binary.shape[1] > 2:
+        col_order = leaves_list(linkage(binary.T, method='average', metric='hamming')).tolist()
+    samples = [samples[i] for i in col_order]
+    df_pav = df_pav.iloc[row_order][samples]
+    cluster_names = [cluster_names[i] for i in row_order]
+    return df_pav, samples, cluster_names, msg
+
+
+def _pav_search_clusters_uncached(directory, session, search_type, terms_text, regions_text, combine='or'):
     messages = []
     terms = _pav_split_terms(terms_text)
     has_regions = isinstance(regions_text, str) and regions_text.strip() != ''
@@ -7428,6 +7816,101 @@ def reset_pav_search(n_reset, n_search):
     return '', '', (n_search or 0) + 1
 
 
+def _pav_table_title(current, default, n, filtered):
+    """'Core-genes' / 'Clusters respecting PAV pattern: 12 clusters (filtered…)' -> same label, new count."""
+    base = current if isinstance(current, str) and current.strip() else default
+    base = re.sub(r'\s*:\s*\d+\s+clusters.*$', '', base).strip() or default
+    return f"{base}: {n} clusters" + (" (filtered by the search)" if filtered else "")
+
+
+@app.callback(
+    Output('table_pangenes', 'rowData', allow_duplicate=True),
+    Output('table_coregenes', 'rowData', allow_duplicate=True),
+    Output('table_accessory', 'rowData', allow_duplicate=True),
+    Output('nb_of_clusters', 'children', allow_duplicate=True),
+    Output('nb_of_selected_clusters', 'children', allow_duplicate=True),
+    Output('nb_of_selected_clusters2', 'children', allow_duplicate=True),
+    Output('my-dashbio-default-circos', 'tracks', allow_duplicate=True),
+    Output('pav_tables_filtered', 'data'),
+    Input('highlight_button', 'n_clicks'),
+    Input('pav_search_mode', 'value'),
+    Input('current_session', 'value'),
+    State('projets', 'value'),
+    State('cluster_search', 'value'),
+    State('bedfile', 'value'),
+    State('pav_search_type', 'value'),
+    State('pav_search_combine', 'value'),
+    State('pav_tables_filtered', 'data'),
+    State('nb_of_clusters', 'children'),
+    State('nb_of_selected_clusters', 'children'),
+    State('nb_of_selected_clusters2', 'children'),
+    State('my-dashbio-default-circos', 'tracks'),
+    prevent_initial_call=True
+)
+def apply_pav_search_to_tables_and_circos(n_search, search_mode, session, proj_title, cluster_search, bedfile, search_type, search_combine,
+                                          was_filtered, title1, title2, title3, current_tracks):
+    """Filter mode: the gene tables (all / core or pattern / singletons or opposite pattern) and the
+    Circos tracks are restricted to the clusters found by the search. Highlight mode or empty search:
+    the full content is restored (only if it had been filtered, to avoid useless reloads)."""
+    if not proj_title or not session:
+        raise PreventUpdate
+    row = query_db("SELECT path FROM projects WHERE title = ?", (proj_title,), one=True)
+    directory = row[0] if row else conf["session_dir"] + "/" + proj_title
+
+    search_ids = None
+    if search_mode == 'filter':
+        search_ids, _ = _pav_search_clusters(directory, session, search_type, cluster_search, bedfile, search_combine)
+    filtered = search_ids is not None
+
+    if not filtered:
+        # a new session (full update) already shows unfiltered tables
+        if ctx.triggered_id == 'current_session' or not was_filtered:
+            return [no_update] * 7 + [False]
+
+    def keep(df, col='ClutserID'):
+        if not filtered or df is None or len(df) == 0 or col not in df.columns:
+            return df
+        return df[_pav_cluster_ids(df[col]).isin(search_ids).values]
+
+    df_all = _pav_read_csv_safe(tmp_dir + "/" + str(session) + ".merged_with_cog_final.csv", sep='\t')
+    df_sel = _pav_read_csv_safe(tmp_dir + "/" + str(session) + ".selected_clusters.csv", index_col=0)
+    df_opp = _pav_read_csv_safe(tmp_dir + "/" + str(session) + ".selected_clusters_opposite.csv", index_col=0)
+    if df_all is None:
+        raise PreventUpdate
+    # tables 2 and 3 show the content of selected_clusters*.csv (core-genes / singletons by default,
+    # or the clusters of the PAV pattern / upset bar clicked)
+    if df_sel is None or 'ClutserID' not in df_sel.columns:
+        df_sel = df_all[df_all['type'] == "Core-gene"] if 'type' in df_all.columns else df_all.iloc[0:0]
+    if df_opp is None or 'ClutserID' not in df_opp.columns:
+        df_opp = df_all[df_all['type'] == "Strain-specific"] if 'type' in df_all.columns else df_all.iloc[0:0]
+    df_all, df_sel, df_opp = keep(df_all), keep(df_sel), keep(df_opp)
+
+    out_tables = [gene_table_records(df_all), gene_table_records(df_sel), gene_table_records(df_opp)]
+    out_titles = [
+        _pav_table_title(title1, "All pangenes", len(df_all), filtered),
+        _pav_table_title(title2, "Core-genes", len(df_sel), filtered),
+        _pav_table_title(title3, "Singletons / specific genes", len(df_opp), filtered),
+    ]
+
+    # Circos: genes (+ / - strands) and the two highlighted sets of the reference genome
+    tracks = no_update
+    df_pos = _pav_read_csv_safe(tmp_dir + "/" + str(session) + ".merged_with_positions2.csv", index_col=0)
+    if current_tracks and len(current_tracks) >= 4 and df_pos is not None and 'name' in df_pos.columns:
+        cols = [c for c in ['name', 'block_id', 'start', 'end', 'color', 'Strand'] if c in df_pos.columns]
+        df_pos = keep(df_pos, 'name')[cols]
+        pos_ids = _pav_cluster_ids(df_pos['name'])
+        tracks = current_tracks
+        if 'Strand' in df_pos.columns:
+            tracks[0].update(data=df_pos[df_pos['Strand'] == '+'].to_dict('records'), type="HIGHLIGHT", config=highlight_config1)
+            tracks[1].update(data=df_pos[df_pos['Strand'] == '-'].to_dict('records'), type="HIGHLIGHT", config=highlight_config2)
+        tracks[2].update(data=df_pos[pos_ids.isin(set(_pav_cluster_ids(df_sel['ClutserID']).dropna())).values].to_dict('records'), type="HIGHLIGHT", config=highlight_config3)
+        tracks[3].update(data=df_pos[pos_ids.isin(set(_pav_cluster_ids(df_opp['ClutserID']).dropna())).values].to_dict('records'), type="HIGHLIGHT", config=highlight_config4)
+
+    if tracks is not no_update:
+        tracks = _genes_circos_display(session, None, tracks)[1]
+    return out_tables + out_titles + [tracks, filtered]
+
+
 @app.callback(
     Output('PAV_graph', 'figure', allow_duplicate=True),
     Output('pav_search_status', 'children'),
@@ -7450,15 +7933,16 @@ def reset_pav_search(n_reset, n_search):
 def heatmap_PAV_callback(proj_title,session,ordering,metadata_table,reference,colorizing_labels,cluster_search,bedfile,colorizing,highlight_button,search_type,search_mode,search_combine):
     if not proj_title or not session:
         raise PreventUpdate
+    no_search = not (cluster_search or '').strip() and not (bedfile or '').strip()
     # switching Highlight/Filter without any search: nothing to redraw
-    if ctx.triggered_id == 'pav_search_mode' and not (cluster_search or '').strip() and not (bedfile or '').strip():
+    if ctx.triggered_id == 'pav_search_mode' and no_search:
         raise PreventUpdate
     return heatmap_PAV(proj_title,session,ordering,metadata_table,reference,colorizing_labels,cluster_search,bedfile,colorizing,highlight_button,
                        search_type=search_type, search_mode=search_mode, search_combine=search_combine, return_status=True)
 
 
 def heatmap_PAV(proj_title,session,ordering,metadata_table,reference,colorizing_labels,cluster_search,bedfile,colorizing,highlight_button,
-                search_type='keyword', search_mode='highlight', search_combine='or', return_status=False):
+                search_type='keyword', search_mode='highlight', search_combine='or', search_recluster=True, return_status=False):
     """Builds the gene PAV heatmap. Also called directly (not as a callback) by apply_selection_in_PAV and
     trigger_heavy_update. With return_status=True, returns (figure, status text of the search)."""
     if not proj_title:
@@ -7752,6 +8236,14 @@ def heatmap_PAV(proj_title,session,ordering,metadata_table,reference,colorizing_
     if ordering == "Hierarchical clustering":
         
         # remove sum and clutserID from the col
+        if search_filter and search_recluster and len(df2) > 0:
+            # hierarchical clustering computed on the filtered subset only
+            try:
+                df2, list_sp2, cluster_names, recluster_msg = _pav_recluster_subset(df2, list_sp2, cluster_names)
+                search_status += " Re-clustered on the subset." + ((" " + recluster_msg) if recluster_msg else "")
+            except Exception as e:
+                logger.warning("PAV search: re-clustering of the subset failed: %s", e)
+                search_status += " (Re-clustering of the subset failed, original order kept.)"
         df2 = df2[list_sp2]
         transposed_df = df2.transpose() 
         
@@ -7794,11 +8286,13 @@ def heatmap_PAV(proj_title,session,ordering,metadata_table,reference,colorizing_
         merged_with_positions_scoary = pd.merge(df_scoary_results, pd.read_csv(tmp_dir + "/" + str(session) + ".df_matrix.csv"), left_on='Gene', right_on='ClutserID', how='right')
         if ordering != "Hierarchical clustering":
             merged_with_positions_scoary = pd.merge(df_scoary_results, merged_with_positions3, left_on='Gene', right_on='ClutserID', how='right')
-        elif search_filter:
-            merged_with_positions_scoary = merged_with_positions_scoary[_pav_cluster_ids(merged_with_positions_scoary['ClutserID']).isin(search_ids).values]
         
 
         pvalues_list = merged_with_positions_scoary['log_pval'].tolist()
+        if search_filter and ordering == "Hierarchical clustering":
+            # p-values in the order of the (filtered, possibly re-clustered) heatmap columns
+            pval_by_id = dict(zip(_pav_cluster_ids(df_scoary_results['Gene']), df_scoary_results['log_pval']))
+            pvalues_list = [pval_by_id.get(i) for i in _pav_cluster_ids(pd.Series(cluster_names)).tolist()]
         
 
 
@@ -8367,7 +8861,16 @@ def parse_vcf(vcf_file, max_variants=2000, samples_subset=None):
     variant_ids = []
     
     with open(vcf_file, 'r') as file:
-        lines = file.readlines()
+        # only the header and the first max_variants variants are read (the VCF of large
+        # pangenomes has millions of variants)
+        lines = []
+        nb_variants_read = 0
+        for line in file:
+            lines.append(line)
+            if not line.startswith('#'):
+                nb_variants_read += 1
+                if nb_variants_read > max_variants:
+                    break
 
         for line in lines:
             if line.startswith('##'):
@@ -8939,8 +9442,7 @@ def show_cluster_with_combination(click_upset,click_singletons,session,current_l
         "Clusters respecting PAV pattern: " + str(len(dictionary_selected)) + " clusters",
         dictionary_selected_opposite,
         "Clusters respecting opposite PAV pattern: " + str(len(dictionary_selected_opposite)) + " clusters",
-        current_layout,
-        current_tracks,
+        *_genes_circos_display(session, current_layout, current_tracks),
         ["Clusters respecting opposite PAV pattern"],
         ["Clusters respecting PAV pattern"],
     )
@@ -10495,11 +10997,14 @@ def build_segments_list(session, reference):
     if os.path.exists(pos_file) and os.path.getsize(pos_file) > 0:
         df_pos = pd.read_csv(pos_file, sep="\t", dtype={"Node": str})
         if {"Node", "Start", "End"}.issubset(df_pos.columns):
-            df_pos = df_pos.drop_duplicates(subset="Node")[["Node", "Start", "End"]]
+            cols = ["Node", "Start", "End"] + (["Chrom"] if "Chrom" in df_pos.columns else [])
+            df_pos = df_pos.drop_duplicates(subset="Node")[cols]
             df_list = df_list.merge(df_pos, on="Node", how="left")
     if "Start" not in df_list.columns:
         df_list["Start"] = None
         df_list["End"] = None
+    if "Chrom" not in df_list.columns:
+        df_list["Chrom"] = None   # positions computed by an older version of generateNodePAVfromGFA.pl
 
     # orientation of the segment in the reference path (sign of the value in node_pav.tsv)
     df_list["Strand"] = ""
@@ -10508,7 +11013,7 @@ def build_segments_list(session, reference):
         df_list.loc[ref_values.str.startswith("-").values, "Strand"] = "-"
         df_list.loc[(ref_values.str.startswith("+") | ref_values.str.match(r"^[1-9]")).values, "Strand"] = "+"
 
-    df_list = df_list[["Node", "Size", "Type", "Nb_genomes", "Start", "End", "Strand", "Genomes"]]
+    df_list = df_list[["Node", "Size", "Type", "Nb_genomes", "Chrom", "Start", "End", "Strand", "Genomes"]]
     df_list.to_csv(prefix + ".segments_list.tsv", sep="\t", index=False)
     return df_list, nb_genomes, presence, list_strains
 
@@ -10534,8 +11039,9 @@ def segments_to_circos(df):
     df_pos = df.dropna(subset=["Start", "End"])
     if df_pos.empty:
         return []
+    has_chrom = "Chrom" in df_pos.columns and df_pos["Chrom"].notna().any()
     return [
-        {"block_id": "reference", "start": int(r.Start), "end": int(r.End), "name": str(r.Node)}
+        {"block_id": str(r.Chrom) if has_chrom else "reference", "start": int(r.Start), "end": int(r.End), "name": str(r.Node)}
         for r in df_pos.itertuples()
     ]
 
@@ -10713,6 +11219,97 @@ def show_segments_with_combination(click, session, reference):
     return compute_segments_view(session, reference, selection) + (selection,)
 
 
+
+
+# Chromosome displayed on the circos of genes (shown only if the reference has several chromosomes)
+@app.callback(
+    Output('genes_circos_chromosome', 'options'),
+    Output('genes_circos_chromosome', 'value'),
+    Output('genes_circos_chromosome_container', 'style'),
+    Output('genes_circos_mode', 'children'),
+    Input('my-dashbio-default-circos', 'layout'),
+    State('current_session', 'value'),
+    prevent_initial_call=True
+)
+def sync_genes_circos_chromosome(circos_layout, session):
+    state = _load_genes_circos_state(session) if session else {}
+    if not state or not state.get("show"):
+        return [], None, {'display': 'none'}, ""
+    options = [{"label": "All chromosomes", "value": "all"}] + [{"label": c, "value": c} for c in state.get("chromosomes", [])]
+    mode = ""
+    if state.get("density"):
+        mode = f"Density of genes per window of {int(state.get('window') or 0) / 1000:,.0f} kb (select a chromosome to see the genes)."
+    return options, state.get("chromosome", "all"), {"display": "flex", "alignItems": "center", "padding": "5px 0"}, mode
+
+
+@app.callback(
+    Output('my-dashbio-default-circos', 'layout', allow_duplicate=True),
+    Output('my-dashbio-default-circos', 'tracks', allow_duplicate=True),
+    Input('genes_circos_chromosome', 'value'),
+    State('current_session', 'value'),
+    State('my-dashbio-default-circos', 'tracks'),
+    prevent_initial_call=True
+)
+def change_genes_circos_chromosome(chromosome, session, current_tracks):
+    if not chromosome or not session:
+        raise PreventUpdate
+    state = _load_genes_circos_state(session)
+    if not state or state.get("chromosome") == chromosome:
+        raise PreventUpdate
+    return _genes_circos_display(session, None, current_tracks or [], chromosome)
+
+# Chromosome of the reference used for the segments: the dropdown is filled after each computation
+# of the segments (only shown if the reference has several chromosomes)
+@app.callback(
+    Output('segments_chromosome', 'options'),
+    Output('segments_chromosome', 'value'),
+    Output('segments_chromosome_container', 'style'),
+    Input('nb_of_segments', 'children'),
+    State('current_session', 'value'),
+    State('reference', 'value'),
+    prevent_initial_call=True
+)
+def sync_segments_chromosome_dropdown(nb_segments, session, reference):
+    choice = _load_segments_chromosome_choice(session, reference) if session and reference else None
+    hidden = {'display': 'none'}
+    if not choice or not choice.get("show"):
+        return [], None, hidden
+    return choice["options"], choice["value"], {"display": "flex", "alignItems": "center", "padding": "0 15px 10px 15px"}
+
+
+# Another chromosome selected: segments recomputed on this chromosome only (PAV matrix, upset plot;
+# the tables, circos and statistics follow through nb_of_segments)
+@app.callback(
+    Output('nb_of_segments', 'children', allow_duplicate=True),
+    Output('nb_of_edges', 'children', allow_duplicate=True),
+    Output('graph_gfa2', 'figure', allow_duplicate=True),
+    Output('pav-node-names-store', 'data', allow_duplicate=True),
+    Output('graph_upset_segments', 'figure', allow_duplicate=True),
+    Input('segments_chromosome', 'value'),
+    State('current_session', 'value'),
+    State('reference', 'value'),
+    State('projets', 'value'),
+    State('specific_to', 'value'),
+    running=[(Output('segments_chromosome', 'disabled'), True, False)],
+    background=True,
+    prevent_initial_call=True
+)
+def change_segments_chromosome(chromosome, session, reference, proj_title, specific_to):
+    if not chromosome or not session or not reference or not proj_title or not validate_session_id(session):
+        raise PreventUpdate
+    choice = _load_segments_chromosome_choice(session, reference)
+    if not choice or choice.get("value") == chromosome:
+        raise PreventUpdate   # already computed on this chromosome
+    row = query_db("SELECT path FROM projects WHERE title = ?", (proj_title,), one=True)
+    directory = row[0] if row else conf["session_dir"] + "/" + str(proj_title)
+    list_sp2 = choice.get("genomes") or []
+    if not list_sp2:
+        raise PreventUpdate
+    _, node_names, graph_gfa2, upset_plot_segments, nb_segments, nb_links = _build_segments_outputs(
+        directory, session, reference, list_sp2, specific_to, chromosome)
+    return nb_segments, nb_links, graph_gfa2, node_names, upset_plot_segments
+
+
 def compute_segments_view(session, reference, specific_to):
     if not session or not reference:
         raise PreventUpdate
@@ -10773,8 +11370,14 @@ def compute_segments_view(session, reference, specific_to):
     df_on_ref = df_list.dropna(subset=["Start", "End"])
     circos_layout = []
     if not df_on_ref.empty:
-        ref_len = int(pd.to_numeric(df_on_ref["End"]).max())
-        circos_layout = [{"id": "reference", "label": str(reference), "len": ref_len, "color": "#4d4d4d"}]
+        if df_on_ref["Chrom"].notna().any():
+            ends = (df_on_ref.assign(_end=pd.to_numeric(df_on_ref["End"], errors="coerce"))
+                    .groupby(df_on_ref["Chrom"].astype(str))["_end"].max())
+            circos_layout = [{"id": chrom, "label": chrom, "len": int(ends[chrom]), "color": "#4d4d4d"}
+                             for chrom in sorted(ends.index, key=_chrom_sort_key)]
+        else:
+            ref_len = int(pd.to_numeric(df_on_ref["End"]).max())
+            circos_layout = [{"id": "reference", "label": str(reference), "len": ref_len, "color": "#4d4d4d"}]
     tracks = [
         {"type": "HIGHLIGHT", "data": segments_to_circos(df_on_ref[df_on_ref["Strand"] != "-"]), "config": highlight_config1},
         {"type": "HIGHLIGHT", "data": segments_to_circos(df_on_ref[df_on_ref["Strand"] == "-"]), "config": highlight_config2},
@@ -11061,6 +11664,75 @@ def snps_files(session):
     return prefix + ".selected_genomes.vcf", prefix + ".snps_list.tsv", prefix + ".snps_alt.tsv"
 
 
+def _parse_snps_vcf_fast(vcf_file):
+    """Vectorised (pandas) version of the parsing of build_snps_tables: same columns and values,
+    about 10 x faster on the VCF of large pangenomes (millions of variants)."""
+    n_meta = 0
+    with open(vcf_file) as fh:
+        for line in fh:
+            if not line.startswith("##"):
+                break
+            n_meta += 1
+    df = pd.read_csv(vcf_file, sep="\t", skiprows=n_meta, dtype=str, keep_default_na=False,
+                     quoting=3, engine="c")
+    if df.shape[1] < 10 or df.columns[0] != "#CHROM":
+        raise ValueError("unexpected VCF header")
+    samples = list(df.columns[9:])
+    ref = df["REF"]
+    alt = df["ALT"]
+    n = len(df)
+    alt_values = np.full((n, len(samples)), np.nan)
+    nb_alt_alleles = np.zeros(n)
+    nb_ref_alleles = np.zeros(n)
+    fmt = df["FORMAT"]
+    gt_first = bool(fmt.str.startswith("GT").all())
+    for j, sample in enumerate(samples):
+        col = df[sample]
+        if not gt_first:
+            raise ValueError("GT is not the first field of FORMAT")
+        gt = col.str.split(":", n=1).str[0] if col.str.contains(":", regex=False).any() else col
+        gt = gt.str.replace("|", "/", regex=False)
+        alleles = gt.str.split("/", expand=True)
+        missing = (alleles.isin([".", ""]) ).any(axis=1).values | gt.eq("").values
+        present = alleles.notna()
+        nb_all = present.sum(axis=1).values
+        nb_zero = (alleles == "0").sum(axis=1).values
+        nb_alt = nb_all - nb_zero
+        ok = ~missing
+        nb_alt_alleles += np.where(ok, nb_alt, 0)
+        nb_ref_alleles += np.where(ok, nb_zero, 0)
+        alt_values[:, j] = np.where(ok, (nb_alt > 0).astype(float), np.nan)
+    total = nb_ref_alleles + nb_alt_alleles
+    with np.errstate(invalid="ignore", divide="ignore"):
+        af = nb_alt_alleles / total
+    maf = np.where(total > 0, np.minimum(af, 1 - af), np.nan)
+    is_alt = alt_values == 1
+    is_ref = alt_values == 0
+    n_alt = is_alt.sum(axis=1)
+    n_ref = is_ref.sum(axis=1)
+    minor_mask = np.where((n_alt <= n_ref)[:, None], is_alt, is_ref)
+    n_minor = minor_mask.sum(axis=1)
+    minor = np.full(n, "", dtype=object)
+    for j, sample in enumerate(samples):
+        minor = np.where(minor_mask[:, j], np.where(minor == "", sample, minor + ", " + sample), minor)
+    minor = np.where((n_minor > 0) & (n_minor <= 5), minor, "")
+    single = (ref.str.len() == 1) & (alt.str.len() == 1)
+    pair = ref.str.upper() + alt.str.upper()
+    var_type = np.where(~single, "Indel/Complex",
+                        np.where(pair.isin(["AG", "GA", "CT", "TC"]), "Transition", "Transversion"))
+    chrom = df["#CHROM"]
+    pos = df["POS"]
+    df_list = pd.DataFrame({
+        "SNP": (chrom + ":" + pos).values, "Chrom": chrom.values, "Position": pos.astype(int).values,
+        "Ref": ref.values, "Alt": alt.values, "Variation": (ref + "/" + alt).values, "Type": var_type,
+        "MAF": np.where(total > 0, np.round(maf.astype(float), 4), np.nan),
+        "Nb_alt": n_alt, "Nb_missing": np.isnan(alt_values).sum(axis=1).astype(int),
+        "Minor_allele_in": minor,
+    })
+    df_alt = pd.DataFrame(alt_values, index=df_list["SNP"].values, columns=samples)
+    return df_list, df_alt
+
+
 def build_snps_tables(session):
     """Parse the VCF of the selected genomes.
     Returns (df_list, df_alt): df_list = one row per SNP, df_alt = 1 if the genome carries the
@@ -11075,58 +11747,65 @@ def build_snps_tables(session):
         df_alt.index = df_alt.index.astype(str)
         return df_list, df_alt
 
-    samples = []
-    records = []
-    alt_rows = []
-    with open(vcf_file) as fh:
-        for line in fh:
-            if line.startswith("##"):
-                continue
-            if line.startswith("#CHROM"):
-                samples = line.rstrip("\n").split("\t")[9:]
-                continue
-            parts = line.rstrip("\n").split("\t")
-            if len(parts) < 10:
-                continue
-            chrom, pos, vid, ref, alt, qual, filt, info, fmt = parts[:9]
-            fmt_keys = fmt.split(":")
-            gt_i = fmt_keys.index("GT") if "GT" in fmt_keys else 0
-            nb_ref_alleles = nb_alt_alleles = 0
-            alt_row = []
-            for val in parts[9:]:
-                fields = val.split(":")
-                gt = fields[gt_i] if gt_i < len(fields) else "."
-                alleles = re.split(r"[/|]", gt)
-                if any(a in (".", "") for a in alleles):
-                    alt_row.append(np.nan)
+    df_list = df_alt = None
+    try:
+        df_list, df_alt = _parse_snps_vcf_fast(vcf_file)
+    except Exception as e:
+        logger.warning("Fast parsing of %s not possible (%s), line by line parsing", vcf_file, e)
+        df_list = df_alt = None
+    if df_list is None:
+        samples = []
+        records = []
+        alt_rows = []
+        with open(vcf_file) as fh:
+            for line in fh:
+                if line.startswith("##"):
                     continue
-                nb_alt = sum(1 for a in alleles if a != "0")
-                nb_alt_alleles += nb_alt
-                nb_ref_alleles += len(alleles) - nb_alt
-                alt_row.append(1 if nb_alt > 0 else 0)
-            total = nb_ref_alleles + nb_alt_alleles
-            af = nb_alt_alleles / total if total else np.nan
-            maf = min(af, 1 - af) if total else np.nan
-            snp_id = f"{chrom}:{pos}"
-            alt_arr = np.array(alt_row, dtype=float)
-            carriers_alt = [s for s, v in zip(samples, alt_arr) if v == 1]
-            carriers_ref = [s for s, v in zip(samples, alt_arr) if v == 0]
-            minor = carriers_alt if len(carriers_alt) <= len(carriers_ref) else carriers_ref
-            if len(ref) == 1 and len(alt) == 1:
-                var_type = "Transition" if frozenset((ref.upper() + alt.upper())) in TRANSITIONS else "Transversion"
-            else:
-                var_type = "Indel/Complex"
-            records.append({
-                "SNP": snp_id, "Chrom": chrom, "Position": int(pos), "Ref": ref, "Alt": alt,
-                "Variation": f"{ref}/{alt}", "Type": var_type,
-                "MAF": round(float(maf), 4) if total else None,
-                "Nb_alt": len(carriers_alt), "Nb_missing": int(np.isnan(alt_arr).sum()),
-                "Minor_allele_in": ", ".join(minor) if 0 < len(minor) <= 5 else "",
-            })
-            alt_rows.append(alt_arr)
+                if line.startswith("#CHROM"):
+                    samples = line.rstrip("\n").split("\t")[9:]
+                    continue
+                parts = line.rstrip("\n").split("\t")
+                if len(parts) < 10:
+                    continue
+                chrom, pos, vid, ref, alt, qual, filt, info, fmt = parts[:9]
+                fmt_keys = fmt.split(":")
+                gt_i = fmt_keys.index("GT") if "GT" in fmt_keys else 0
+                nb_ref_alleles = nb_alt_alleles = 0
+                alt_row = []
+                for val in parts[9:]:
+                    fields = val.split(":")
+                    gt = fields[gt_i] if gt_i < len(fields) else "."
+                    alleles = re.split(r"[/|]", gt)
+                    if any(a in (".", "") for a in alleles):
+                        alt_row.append(np.nan)
+                        continue
+                    nb_alt = sum(1 for a in alleles if a != "0")
+                    nb_alt_alleles += nb_alt
+                    nb_ref_alleles += len(alleles) - nb_alt
+                    alt_row.append(1 if nb_alt > 0 else 0)
+                total = nb_ref_alleles + nb_alt_alleles
+                af = nb_alt_alleles / total if total else np.nan
+                maf = min(af, 1 - af) if total else np.nan
+                snp_id = f"{chrom}:{pos}"
+                alt_arr = np.array(alt_row, dtype=float)
+                carriers_alt = [s for s, v in zip(samples, alt_arr) if v == 1]
+                carriers_ref = [s for s, v in zip(samples, alt_arr) if v == 0]
+                minor = carriers_alt if len(carriers_alt) <= len(carriers_ref) else carriers_ref
+                if len(ref) == 1 and len(alt) == 1:
+                    var_type = "Transition" if frozenset((ref.upper() + alt.upper())) in TRANSITIONS else "Transversion"
+                else:
+                    var_type = "Indel/Complex"
+                records.append({
+                    "SNP": snp_id, "Chrom": chrom, "Position": int(pos), "Ref": ref, "Alt": alt,
+                    "Variation": f"{ref}/{alt}", "Type": var_type,
+                    "MAF": round(float(maf), 4) if total else None,
+                    "Nb_alt": len(carriers_alt), "Nb_missing": int(np.isnan(alt_arr).sum()),
+                    "Minor_allele_in": ", ".join(minor) if 0 < len(minor) <= 5 else "",
+                })
+                alt_rows.append(alt_arr)
 
-    df_list = pd.DataFrame(records)
-    df_alt = pd.DataFrame(alt_rows, index=[r["SNP"] for r in records], columns=samples)
+        df_list = pd.DataFrame(records)
+        df_alt = pd.DataFrame(alt_rows, index=[r["SNP"] for r in records], columns=samples)
     # drop possible duplicated positions (keep first)
     keep = ~df_alt.index.duplicated()
     df_alt = df_alt[keep]
@@ -11145,6 +11824,10 @@ def snps_pattern_masks(df_alt, selection):
     pattern = complete & (values == sel.astype(float)).all(axis=1)
     opposite = complete & (values == (~sel).astype(float)).all(axis=1)
     return pattern, opposite
+
+
+# maximum number of variants sent to the browser in each table of the tab SNPs
+SNP_TABLE_MAX_ROWS = 20000
 
 
 def compute_snps_view(session, specific_to):
@@ -11197,8 +11880,16 @@ def compute_snps_view(session, specific_to):
     df2.to_csv(prefix + ".snps_table2.tsv", sep="\t", index=False)
     df3.to_csv(prefix + ".snps_table3.tsv", sep="\t", index=False)
 
-    return (segments_to_records(df_list), summary, segments_to_records(df2), segments_to_records(df3),
-            title1, title2, title3, str(len(df_indels)))
+    # large pangenomes (millions of variants): only the first rows are sent to the browser,
+    # the "Download table" buttons give the full tables
+    def shown(title, df_sub):
+        if len(df_sub) <= SNP_TABLE_MAX_ROWS:
+            return title
+        return f"{title} (first {SNP_TABLE_MAX_ROWS:,} displayed, 'Download table' for the full list)"
+
+    return (segments_to_records(df_list.head(SNP_TABLE_MAX_ROWS)), summary,
+            segments_to_records(df2.head(SNP_TABLE_MAX_ROWS)), segments_to_records(df3.head(SNP_TABLE_MAX_ROWS)),
+            shown(title1, df_list), shown(title2, df2), shown(title3, df3), str(len(df_indels)))
 
 
 def variant_counts_text(df):
@@ -12603,6 +13294,29 @@ def variant_density(rows, layout, bin_size):
     return data
 
 
+# beyond this number of variants, the pattern tracks of the SNP circos show densities instead of points
+SNP_CIRCOS_MAX_POINTS = 5000
+
+
+def variant_density_df(df, layout, bin_size):
+    """Same as variant_density, from a DataFrame (Chrom, Position): fast for millions of variants."""
+    lengths = {b["id"]: b["len"] for b in layout}
+    counts = {}
+    if df is not None and not df.empty:
+        chrom = df["Chrom"].astype(str)
+        pos = pd.to_numeric(df["Position"], errors="coerce")
+        ok = chrom.isin(lengths.keys()) & pos.notna()
+        counts = (pd.DataFrame({"c": chrom[ok], "b": (pos[ok] // bin_size).astype(int)})
+                  .groupby(["c", "b"]).size().to_dict())
+    data = []
+    for block in layout:
+        n_bins = (block["len"] + bin_size - 1) // bin_size
+        for b in range(n_bins):
+            data.append({"block_id": block["id"], "start": b * bin_size, "end": min((b + 1) * bin_size, block["len"]),
+                         "value": int(counts.get((block["id"], b), 0))})
+    return data
+
+
 def variant_points(rows, layout):
     ids = {b["id"] for b in layout}
     return [{"block_id": str(r.get("Chrom")), "position": int(r.get("Position", 0)), "value": 1, "name": r.get("SNP", "")}
@@ -12621,29 +13335,58 @@ def variant_points(rows, layout):
 def update_circos_snps(variants, pattern, opposite, session):
     if not session:
         raise PreventUpdate
+    # the tables only contain the first SNP_TABLE_MAX_ROWS variants: the circos uses the complete
+    # tables (cached tsv files) when they are larger
+    prefix = tmp_dir + "/" + str(session)
     variants = variants or []
-    snps = [r for r in variants if r.get("Type") in ("Transition", "Transversion")]
-    indels = [r for r in variants if r.get("Type") not in ("Transition", "Transversion")]
     df_all = pd.DataFrame(variants)
+    df_full = None
+    if len(variants) >= SNP_TABLE_MAX_ROWS:
+        try:
+            df_full, _ = build_snps_tables(session)
+        except Exception as e:
+            logger.warning("Could not read the complete table of variants: %s", e)
+            df_full = None
+    if df_full is not None and not df_full.empty:
+        df_all = df_full
     if df_all.empty:
         return [], []
-    layout = vcf_contig_layout(tmp_dir + "/" + str(session) + ".selected_genomes.vcf", df_all)
+
+    def full_table(rows, suffix):
+        f = prefix + suffix
+        if rows and len(rows) >= SNP_TABLE_MAX_ROWS and os.path.exists(f):
+            try:
+                return pd.read_csv(f, sep="\t", dtype={"SNP": str, "Chrom": str}, usecols=["SNP", "Chrom", "Position", "Type"])
+            except Exception as e:
+                logger.warning("Could not read %s: %s", f, e)
+        return pd.DataFrame(rows or [], columns=["SNP", "Chrom", "Position", "Type"])
+
+    df_pattern = full_table(pattern, ".snps_table2.tsv")
+    df_opposite = full_table(opposite, ".snps_table3.tsv")
+    layout = vcf_contig_layout(prefix + ".selected_genomes.vcf", df_all)
     if not layout:
         return [], []
     total = sum(b["len"] for b in layout)
     bin_size = max(1000, int(total / 300))
     tooltip = {"name": "value"}
+    is_snp = df_all["Type"].isin(["Transition", "Transversion"])
+
+    def pattern_track(df, inner, outer, color):
+        # points for a few thousands of variants, density beyond
+        if len(df) <= SNP_CIRCOS_MAX_POINTS:
+            return {"type": "SCATTER", "data": variant_points(df.to_dict("records"), layout),
+                    "config": {"innerRadius": inner, "outerRadius": outer, "min": 0, "max": 2, "color": color,
+                               "strokeWidth": 0, "size": 20, "shape": "circle", "tooltipContent": {"name": "name"}}}
+        return {"type": "HISTOGRAM", "data": variant_density_df(df, layout, bin_size),
+                "config": {"innerRadius": inner, "outerRadius": outer, "color": color, "tooltipContent": tooltip}}
+
     tracks = [
-        {"type": "HISTOGRAM", "data": variant_density(snps, layout, bin_size),
+        {"type": "HISTOGRAM", "data": variant_density_df(df_all[is_snp], layout, bin_size),
          "config": {"innerRadius": 300, "outerRadius": 360, "color": SNP_CIRCOS_COLORS["snps"], "tooltipContent": tooltip}},
-        {"type": "HISTOGRAM", "data": variant_density(indels, layout, bin_size),
+        {"type": "HISTOGRAM", "data": variant_density_df(df_all[~is_snp], layout, bin_size),
          "config": {"innerRadius": 245, "outerRadius": 295, "color": SNP_CIRCOS_COLORS["indels"], "tooltipContent": tooltip}},
-        {"type": "SCATTER", "data": variant_points(pattern, layout),
-         "config": {"innerRadius": 205, "outerRadius": 240, "min": 0, "max": 2, "color": SNP_CIRCOS_COLORS["pattern"],
-                    "strokeWidth": 0, "size": 20, "shape": "circle", "tooltipContent": {"name": "name"}}},
-        {"type": "SCATTER", "data": variant_points(opposite, layout),
-         "config": {"innerRadius": 165, "outerRadius": 200, "min": 0, "max": 2, "color": SNP_CIRCOS_COLORS["opposite"],
-                    "strokeWidth": 0, "size": 20, "shape": "circle", "tooltipContent": {"name": "name"}}},
+        pattern_track(df_pattern, 205, 240, SNP_CIRCOS_COLORS["pattern"]),
+        pattern_track(df_opposite, 165, 200, SNP_CIRCOS_COLORS["opposite"]),
     ]
     return layout, tracks
 

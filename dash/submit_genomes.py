@@ -632,6 +632,152 @@ def check_gff(gff_file: str) -> bool:
         return False
 
 
+##############################################################################################
+# Genome statistics (number of sequences, size) and GPS coordinates, computed once at submission
+# and stored in the project directory, so that panexplorer2.py does not have to read the genomes:
+#   - genome_assembly_stats.tsv : strain, nb_sequences, length   (read by panexplorer2.py)
+#   - metadata.xls              : Latitude / Longitude columns filled from the /lat_lon qualifier
+##############################################################################################
+
+def parse_lat_lon(value):
+    """'16.05 N 2.28 W' (GenBank /lat_lon) or '16.05, -2.28' -> (lat, lon) in decimal degrees, or None."""
+    if not value:
+        return None
+    v = str(value).strip()
+    m = re.match(r"^\s*([0-9.]+)\s*([NS])[\s,]+([0-9.]+)\s*([EW])\s*$", v, re.I)
+    if m:
+        lat = float(m.group(1)) * (-1 if m.group(2).upper() == "S" else 1)
+        lon = float(m.group(3)) * (-1 if m.group(4).upper() == "W" else 1)
+    else:
+        m = re.match(r"^\s*(-?[0-9.]+)\s*[,;\s]\s*(-?[0-9.]+)\s*$", v)
+        if not m:
+            return None
+        lat, lon = float(m.group(1)), float(m.group(2))
+    if -90 <= lat <= 90 and -180 <= lon <= 180:
+        return round(lat, 5), round(lon, 5)
+    return None
+
+
+def genbank_stats_and_gps(path):
+    """Read a GenBank file (.gb/.gbk/.gbff, gzipped or not): number of records (chromosomes, plasmids,
+    contigs...), total length (bp) and the first /lat_lon found in a source feature."""
+    opener = gzip.open if str(path).endswith(".gz") else open
+    nb, total, gps = 0, 0, None
+    lat_lon_buffer = None
+    with opener(path, "rt", errors="replace") as fh:
+        for line in fh:
+            if line.startswith("LOCUS"):
+                nb += 1
+                m = re.search(r"\s(\d+)\s+bp", line)
+                total += int(m.group(1)) if m else 0
+            elif gps is None and "/lat_lon=" in line:
+                lat_lon_buffer = line.split("/lat_lon=", 1)[1].strip()
+                if lat_lon_buffer.count('"') >= 2 or not lat_lon_buffer.startswith('"'):
+                    gps = parse_lat_lon(lat_lon_buffer.strip('"'))
+                    lat_lon_buffer = None
+            elif lat_lon_buffer is not None:
+                # qualifier value continued on the next line
+                lat_lon_buffer += " " + line.strip()
+                if lat_lon_buffer.count('"') >= 2:
+                    gps = parse_lat_lon(lat_lon_buffer.strip('"'))
+                    lat_lon_buffer = None
+    return nb, total, gps
+
+
+def fasta_stats(path):
+    """Number of sequences and total length of a FASTA file (gzipped or not)."""
+    opener = gzip.open if str(path).endswith(".gz") else open
+    nb, total = 0, 0
+    with opener(path, "rt", errors="replace") as fh:
+        for line in fh:
+            if line.startswith(">"):
+                nb += 1
+            else:
+                total += len(line.strip())
+    return nb, total
+
+
+def annotate_project_genomes(project_dir, fasta_files=None):
+    """Write <project_dir>/genome_assembly_stats.tsv and add Latitude / Longitude to metadata.xls.
+    fasta_files: optional {strain: fasta path} for the projects submitted as GFF + FASTA."""
+    try:
+        genomes_dir = os.path.join(project_dir, "genomes", "genomes")
+        stats, gps = {}, {}
+        if os.path.isdir(genomes_dir):
+            for f in sorted(os.listdir(genomes_dir)):
+                m = re.match(r"^(.+)\.(gbff\.gz|gbff|gbk|gb)$", f)
+                if not m or m.group(1) in stats:
+                    continue
+                try:
+                    nb, total, coords = genbank_stats_and_gps(os.path.join(genomes_dir, f))
+                except Exception as e:
+                    logger.warning("Could not read %s: %s", f, e)
+                    continue
+                if nb:
+                    stats[m.group(1)] = (nb, total)
+                if coords:
+                    gps[m.group(1)] = coords
+        for strain, fasta in (fasta_files or {}).items():
+            if strain not in stats and os.path.exists(fasta):
+                try:
+                    nb, total = fasta_stats(fasta)
+                    if nb:
+                        stats[strain] = (nb, total)
+                except Exception as e:
+                    logger.warning("Could not read %s: %s", fasta, e)
+
+        if stats:
+            stats_file = os.path.join(project_dir, "genome_assembly_stats.tsv")
+            if is_safe_path(stats_file, session_dir):
+                pd.DataFrame([{"strain": k, "nb_sequences": v[0], "length": v[1]} for k, v in stats.items()],
+                             columns=["strain", "nb_sequences", "length"]).to_csv(stats_file, sep="\t", index=False)
+
+        metadata_file = os.path.join(project_dir, "metadata.xls")
+        if gps and os.path.exists(metadata_file) and is_safe_path(metadata_file, session_dir):
+            df = pd.read_csv(metadata_file, sep="\t", dtype=str)
+            if "Latitude" not in df.columns:
+                df["Latitude"] = ""
+            if "Longitude" not in df.columns:
+                df["Longitude"] = ""
+            for i, strain in df["Strain name"].astype(str).items():
+                coords = gps.get(strain) or gps.get(sanitize_filename(strain))
+                if coords and str(df.at[i, "Latitude"]).strip() in ("", "nan", "None"):
+                    df.at[i, "Latitude"], df.at[i, "Longitude"] = str(coords[0]), str(coords[1])
+            df.to_csv(metadata_file, sep="\t", index=False)
+            os.chmod(metadata_file, 0o644)
+    except Exception as e:
+        logger.error("Error while computing genome statistics / GPS coordinates: %s", e)
+
+
+
+PANGENOME_SOFTWARES = {"panacota": "PanACoTA", "orthofinder": "OrthoFinder", "pggb": "PGGB"}
+
+
+def write_pangenome_software(session, software, min_percentage_identity, input_type):
+    """Write <session_dir>/<session>/pangenome_software.json, read by panexplorer2.py
+    to display the pan-genome software of the project."""
+    if not validate_session_id(session) or software not in PANGENOME_SOFTWARES:
+        return
+    project_dir = os.path.join(session_dir, str(session))
+    info_file = os.path.join(project_dir, "pangenome_software.json")
+    if not is_safe_path(info_file, session_dir):
+        return
+    try:
+        os.makedirs(project_dir, exist_ok=True)
+        info = {
+            "software": software,
+            "software_name": PANGENOME_SOFTWARES[software],
+            "min_percentage_identity": min_percentage_identity,
+            "input_type": input_type,
+            "submission_date": time.strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        with open(info_file, "w", encoding="utf-8") as f:
+            json.dump(info, f, indent=2)
+        os.chmod(info_file, 0o644)
+    except Exception as e:
+        logger.warning("Could not write %s: %s", info_file, e)
+
+
 def run_external_command(email_address, valid_list, min_percentage_identity, session, software,input_type):
 
     # Validate session to prevent injection attacks
@@ -639,12 +785,16 @@ def run_external_command(email_address, valid_list, min_percentage_identity, ses
         logger.error("Invalid session ID attempted: %s", session)
         return
 
+    # pan-genome software chosen at submission, displayed by panexplorer2.py
+    write_pangenome_software(session, software, min_percentage_identity, input_type)
+
     path = UPLOAD_DIR + "/" + str(session)
 
     if input_type == "eukaryotic" and os.path.exists(path) and os.path.exists(f"{session_dir}/{session}/summary_upload.csv"):
 
         countries = {}
         dict_strains = {}
+        fasta_files = {}
 
         # Remove invalid genomes before proceeding
         df = pd.read_csv(f"{session_dir}/{session}/summary_upload.csv", sep="\t")
@@ -663,6 +813,7 @@ def run_external_command(email_address, valid_list, min_percentage_identity, ses
                 subprocess.run(["gzip", f"{upload_path}/forzip/{basename}.fasta"], check=True)
 
                 dict_strains[basename] = basename
+                fasta_files[basename] = f"{upload_path}/forzip/{basename}.fasta.gz"
                 # with gzip.open(f"{upload_path}/{basename}.fasta.gz", "rb") as f_in:
                 #     with open(f"{upload_path}/forzip/{basename}.fasta", "wb") as f_out:
                 #         shutil.copyfileobj(f_in, f_out)
@@ -698,6 +849,7 @@ def run_external_command(email_address, valid_list, min_percentage_identity, ses
                     country = countries.get(strain, "")
                     f.write(f"{strain}\t{country}\t\t\n")
             os.chmod(metadata_file, 0o644)
+        annotate_project_genomes(os.path.join(session_dir, session), fasta_files)
         
     
     elif os.path.exists(path) and os.path.exists(f"{session_dir}/{session}/summary_upload.csv"):
@@ -808,6 +960,7 @@ def run_external_command(email_address, valid_list, min_percentage_identity, ses
                         country = countries.get(strain, "")
                         f.write(f"{strain}\t{country}\t\t\n")
                 os.chmod(metadata_file, 0o644)
+            annotate_project_genomes(os.path.join(session_dir, session))
 
     elif valid_list and valid_list.count(",") + 1 > 1:
 
@@ -921,6 +1074,7 @@ def run_external_command(email_address, valid_list, min_percentage_identity, ses
                     country = countries.get(accession, "")
                     f.write(f"{strain}\t{country}\t\t\n")
             os.chmod(metadata_file, 0o644)
+        annotate_project_genomes(os.path.join(session_dir, session))
 
     try:
         script_path = os.path.join(os.path.dirname(__file__), "PanExplorer_galaxy_bioblend.py")
@@ -974,6 +1128,10 @@ def run_external_command(email_address, valid_list, min_percentage_identity, ses
 
                 proc = subprocess.Popen(cmd_args, **popen_kwargs)
                 proc.wait()
+            if validate_session_id(session):
+                # written again in case the workflow has rewritten the project directory
+                write_pangenome_software(session, software, min_percentage_identity, input_type)
+                annotate_project_genomes(os.path.join(session_dir, str(session)))
 
     except subprocess.CalledProcessError as e:
         logger.error("Subprocess error: %s", str(e))

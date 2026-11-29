@@ -9,6 +9,18 @@ my $gfa_file = $ARGV[0];
 my $reference = $ARGV[1];
 my $output_basename = $ARGV[2];
 my $list_individuals = $ARGV[3]; # comma-separated list of individuals to include, if empty include all
+my $chromosome = $ARGV[4];       # optional: chromosome of the reference to analyse (empty or "all" = all chromosomes)
+
+# chromosome names compared without "chr"/"Chr"/"chromosome" prefix, leading zeros and ":start-end" suffix
+# (so that "1", "chr1", "Chr01" designate the same chromosome in all genomes)
+sub chrom_key {
+    my $c = lc(defined $_[0] ? $_[0] : "");
+    $c =~ s/:\d+-\d+$//;
+    $c =~ s/^(chromosome|chrom|chr)[_\-]?//;
+    $c =~ s/^0+(?=\d)//;
+    return $c;
+}
+my $selected_key = (defined $chromosome && $chromosome ne "" && lc($chromosome) ne "all") ? chrom_key($chromosome) : "";
 
 my @individuals_to_include;
 my %inds_to_include;
@@ -21,39 +33,45 @@ if (defined $list_individuals && $list_individuals ne "") {
 }
 
 my %paths;
+my @reference_paths;   # [chromosome, nodes] of the reference, in the order of the GFA
 my $links = 0;
 open(GFA, $gfa_file) or die "Cannot open pangenome.gfa: $!";
 while(<GFA>) {
-    chomp;
-    if (/^S\t(\d+)\t(\w+)/) {
-        
-        my $segment_id = $1;
-        my $segment_seq = $2;
-        my $length = length($segment_seq);
-        $node_lengths{$segment_id} = $length;
-    }
-    if (/^L/) {
+    my $type = substr($_, 0, 2);
+    if ($type eq "L\t") {
         $links++;
+        next;
     }
-    if (/^P\t([^\s]+)\t([^\s]+)\t/){
+    chomp;
+    if ($type eq "S\t") {
+        # length of the sequence without copying it (millions of segments)
+        my $t1 = index($_, "\t", 2);
+        next if $t1 < 0;
+        my $t2 = index($_, "\t", $t1 + 1);
+        $t2 = length($_) if $t2 < 0;
+        $node_lengths{substr($_, 2, $t1 - 2)} = $t2 - $t1 - 1;
+        next;
+    }
+    next if $type ne "P\t";
+    if (/^P\t([^\t]+)\t([^\t]+)/){
         my $path_name = $1;
-        my ($genome, $rest,$chrom) = split(/#/, $path_name);
         my $path_nodes = $2;
-        my $nb_nodes = scalar split(/,/, $path_nodes);
+        my ($genome, $rest, $chrom) = split(/#/, $path_name, 3);
+        $chrom = "" unless defined $chrom;
 
         if (! $inds_to_include{$genome}) {
             # Only consider paths for individuals in the include list (if provided
             next;
         }
-        if ($chrom =~/^\d+$/ && $chrom != 2){
+        if ($selected_key ne "" && chrom_key($chrom) ne $selected_key) {
+            # only the selected chromosome
             next;
         }
-        if ($paths{$genome}){
-            # my $nb_nodes2 = scalar split(/,/, $paths{$genome});
-            # if ($nb_nodes2 < $nb_nodes){
-            #     $paths{$genome} = $path_nodes;
-            # }
-            $paths{$genome} .= $path_nodes;
+        if ($genome eq $reference) {
+            push(@reference_paths, [$chrom, $path_nodes]);
+        }
+        if (defined $paths{$genome}) {
+            $paths{$genome} .= ",".$path_nodes;
         }
         else{
             $paths{$genome} = $path_nodes;
@@ -69,46 +87,53 @@ close(STATS);
 
 
 my %node_positions;
-my $path_of_reference = $paths{$reference};
-my @nodes_in_path = split(/,/, $path_of_reference);
-my $position = 0;
+my @nodes_in_path;
 my @valid_nodes;
 my %node_series;
 my %strand_of_node;
 my %strand_of_node_for_reference;
 my %pav;
 my $count = 0; 
+my $offset = 0;   # cumulative position (all selected chromosomes end to end), used by the GFA viewer
 open(NODE_POS, ">$output_basename.node_positions.tsv");
-print NODE_POS "Node\tStart\tEnd\n";
-foreach my $node(@nodes_in_path) {
-    my $strand = "+";
-    if ($node =~ /\+$/) {
-        $strand = "+";
-    } elsif ($node =~ /-$/) {
-        $strand = "-";
-    }
-    $node =~ s/[+-]//;  # Remove orientation if present
-    $strand_of_node{$node} = "+";
-    $strand_of_node_for_reference{$node} = $strand;
-    if (exists $node_lengths{$node}) {
-        my $length=$node_lengths{$node};
-
-        if ($length > 100) {
-        #if ($length > 1) {
-            $count++;
-            my $node_name = $count."_".$node;
-            push(@valid_nodes, $node);
-            $node_lengths{$node_name} = $length;
-            my $start = $position + 1;  
-            my $end = $position + $length;
-            print NODE_POS "$node_name\t$start\t$end\n";
-            $node_positions{$node} = "$start,$end";
-            $node_series{$reference} .= "$start,$end|";
-            $pav{$node}{$reference} = $strand.$length;
+print NODE_POS "Node\tStart\tEnd\tChrom\n";
+foreach my $reference_path (@reference_paths) {
+    my ($chrom, $chrom_nodes) = @$reference_path;
+    my $position = 0;   # position on this chromosome
+    foreach my $node (split(/,/, $chrom_nodes)) {
+        my $strand = "+";
+        if ($node =~ /\+$/) {
+            $strand = "+";
+        } elsif ($node =~ /-$/) {
+            $strand = "-";
         }
-        $position += $length; 
-        # Node exists in the GFA, length already recorded
-    } 
+        $node =~ s/[+-]//;  # Remove orientation if present
+        push(@nodes_in_path, $node);
+        $strand_of_node{$node} = "+";
+        $strand_of_node_for_reference{$node} = $strand;
+        if (exists $node_lengths{$node}) {
+            my $length=$node_lengths{$node};
+
+            if ($length > 100) {
+            #if ($length > 1) {
+                $count++;
+                my $node_name = $count."_".$node;
+                push(@valid_nodes, $node);
+                $node_lengths{$node_name} = $length;
+                my $start = $position + 1;  
+                my $end = $position + $length;
+                print NODE_POS "$node_name\t$start\t$end\t$chrom\n";
+                my $cumulative_start = $offset + $start;
+                my $cumulative_end = $offset + $end;
+                $node_positions{$node} = "$cumulative_start,$cumulative_end";
+                $node_series{$reference} .= "$cumulative_start,$cumulative_end|";
+                $pav{$node}{$reference} = $strand.$length;
+            }
+            $position += $length; 
+            # Node exists in the GFA, length already recorded
+        } 
+    }
+    $offset += $position;
 }
 close(NODE_POS);
 my @list_colors= ("#e6194b", "#3cb44b", "#ffe119", "#4363d8", "#f58231", "#911eb4", "#46f0f0", "#f032e6", "#bcf60c", "#fabebe", "#008080", "#e6beff", "#9a6324", "#fffac8", "#800000", "#aaffc3", "#808000", "#ffd8b1", "#000075", "#808080", "#ffffff", "#000000");
