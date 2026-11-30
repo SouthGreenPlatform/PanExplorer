@@ -442,7 +442,9 @@ def process_genbank_files(input_dir, output_dir):
 
                     new_locus_name = f"{clean_filename}{locus_num}"
 
-                    line = line.replace(current_locus, new_locus_name)
+                    # replace only the name token: str.replace() also rewrote every occurrence of a short
+                    # name (e.g. "1") inside the sequence length and the date ("7210253 bp" -> "72<name>0253 bp")
+                    line = line[:m.start(1)] + new_locus_name + line[m.end(1):]
 
                     evidences_LOCUS += 1
 
@@ -664,12 +666,28 @@ def genbank_stats_and_gps(path):
     opener = gzip.open if str(path).endswith(".gz") else open
     nb, total, gps = 0, 0, None
     lat_lon_buffer = None
+    locus_len, seq_len, in_seq = 0, 0, False
+
+    def _record_length():
+        # length of the sequence itself (ORIGIN section) when present, else the LOCUS size
+        return seq_len if seq_len > 0 else locus_len
+
     with opener(path, "rt", errors="replace") as fh:
         for line in fh:
+            if in_seq:
+                if line.startswith("//"):
+                    in_seq = False
+                else:
+                    seq_len += sum(1 for c in line if c.isalpha())
+                continue
             if line.startswith("LOCUS"):
+                if nb:
+                    total += _record_length()
                 nb += 1
-                m = re.search(r"\s(\d+)\s+bp", line)
-                total += int(m.group(1)) if m else 0
+                m = re.match(r"^LOCUS\s+\S+\s+(\d+)\s+bp", line)
+                locus_len, seq_len = (int(m.group(1)) if m else 0), 0
+            elif line.startswith("ORIGIN"):
+                in_seq = True
             elif gps is None and "/lat_lon=" in line:
                 lat_lon_buffer = line.split("/lat_lon=", 1)[1].strip()
                 if lat_lon_buffer.count('"') >= 2 or not lat_lon_buffer.startswith('"'):
@@ -681,6 +699,8 @@ def genbank_stats_and_gps(path):
                 if lat_lon_buffer.count('"') >= 2:
                     gps = parse_lat_lon(lat_lon_buffer.strip('"'))
                     lat_lon_buffer = None
+    if nb:
+        total += _record_length()
     return nb, total, gps
 
 
@@ -697,26 +717,108 @@ def fasta_stats(path):
     return nb, total
 
 
-def annotate_project_genomes(project_dir, fasta_files=None):
+GENOME_STATS_FILE = "genome_assembly_stats.tsv"
+
+
+def read_genome_stats(project_dir):
+    """{strain: (nb_sequences, length)} already stored in <project_dir>/genome_assembly_stats.tsv (valid rows only)."""
+    stats = {}
+    stats_file = os.path.join(project_dir, GENOME_STATS_FILE)
+    if os.path.exists(stats_file):
+        try:
+            df = pd.read_csv(stats_file, sep="\t", dtype={"strain": str})
+            for r in df.itertuples():
+                nb, length = int(r.nb_sequences), int(r.length)
+                if nb > 0 and length > 0:
+                    stats[str(r.strain)] = (nb, length)
+        except Exception as e:
+            logger.warning("Could not read %s: %s", stats_file, e)
+    return stats
+
+
+def upload_summary_stats(project_dir):
+    """{cleaned file name: (number of contigs, genome size)} from <project_dir>/summary_upload.csv, i.e. the values
+    computed with Biopython when the GenBank files were checked at upload. The key is the file name without
+    "_", "." and "-", as done by process_genbank_files (SCIR233.gbff -> SCIR233gbff)."""
+    stats = {}
+    summary = os.path.join(project_dir, "summary_upload.csv")
+    if not os.path.exists(summary):
+        return stats
+    try:
+        df = pd.read_csv(summary, sep="\t", dtype=str)
+        for r in df.to_dict("records"):
+            if str(r.get("Valid")) != "✅":
+                continue
+            try:
+                nb = int(float(r.get("Number of contigs")))
+                length = int(float(r.get("Genome size (bp)")))
+            except (TypeError, ValueError):
+                continue
+            if nb > 0 and length > 0:
+                stats[re.sub(r"[_\.\-]", "", str(r.get("File name")))] = (nb, length)
+    except Exception as e:
+        logger.warning("Could not read %s: %s", summary, e)
+    return stats
+
+
+def ncbi_summary_stats(accession):
+    """(number of scaffolds, total sequence length) of a public assembly, from the
+    'datasets summary' json written in tmp_dir by check_public_genomes, or None."""
+    f = os.path.join(tmp_dir, f"{accession}.json")
+    if not os.path.exists(f):
+        return None
+    try:
+        with open(f) as fh:
+            for line in fh:
+                data = json.loads(line)
+                asm = data.get("assembly_stats", {})
+                nb = int(asm.get("number_of_scaffolds") or asm.get("number_of_contigs") or 0)
+                length = int(asm.get("total_sequence_length") or 0)
+                if nb > 0 and length > 0:
+                    return nb, length
+    except Exception as e:
+        logger.warning("Could not read %s: %s", f, e)
+    return None
+
+
+def annotate_project_genomes(project_dir, fasta_files=None, known_stats=None):
     """Write <project_dir>/genome_assembly_stats.tsv and add Latitude / Longitude to metadata.xls.
-    fasta_files: optional {strain: fasta path} for the projects submitted as GFF + FASTA."""
+    fasta_files: optional {strain: fasta path} for the projects submitted as GFF + FASTA.
+    known_stats: optional {strain: (nb_sequences, length)} known at submission (upload check, NCBI summary).
+    The values already stored in genome_assembly_stats.tsv are kept, so that the later calls (after the
+    workflow) do not replace the sizes computed at submission; only the missing genomes are read."""
     try:
         genomes_dir = os.path.join(project_dir, "genomes", "genomes")
-        stats, gps = {}, {}
+        stats = read_genome_stats(project_dir)
+        for strain, v in (known_stats or {}).items():
+            try:
+                if v and int(v[0]) > 0 and int(v[1]) > 0:
+                    stats[str(strain)] = (int(v[0]), int(v[1]))
+            except (TypeError, ValueError, IndexError):
+                continue
+        gps = {}
         if os.path.isdir(genomes_dir):
-            for f in sorted(os.listdir(genomes_dir)):
+            # original .gbff.gz first: the .gb files are rewritten by GetSequences.pl / the workflow
+            def _order(f):
+                return (0 if f.endswith(".gbff.gz") else 1, f)
+            for f in sorted(os.listdir(genomes_dir), key=_order):
                 m = re.match(r"^(.+)\.(gbff\.gz|gbff|gbk|gb)$", f)
-                if not m or m.group(1) in stats:
+                if not m:
                     continue
+                strain = m.group(1)
+                if strain in stats and strain in gps:
+                    continue
+                if strain in stats and f.endswith(".gb"):
+                    continue    # size already known, and no GPS in the .gb rewritten from the .gbff.gz
                 try:
                     nb, total, coords = genbank_stats_and_gps(os.path.join(genomes_dir, f))
                 except Exception as e:
                     logger.warning("Could not read %s: %s", f, e)
                     continue
-                if nb:
-                    stats[m.group(1)] = (nb, total)
-                if coords:
-                    gps[m.group(1)] = coords
+                if nb and total and strain not in stats:
+                    stats[strain] = (nb, total)
+                if coords and strain not in gps:
+                    gps[strain] = coords
         for strain, fasta in (fasta_files or {}).items():
             if strain not in stats and os.path.exists(fasta):
                 try:
@@ -727,7 +829,7 @@ def annotate_project_genomes(project_dir, fasta_files=None):
                     logger.warning("Could not read %s: %s", fasta, e)
 
         if stats:
-            stats_file = os.path.join(project_dir, "genome_assembly_stats.tsv")
+            stats_file = os.path.join(project_dir, GENOME_STATS_FILE)
             if is_safe_path(stats_file, session_dir):
                 pd.DataFrame([{"strain": k, "nb_sequences": v[0], "length": v[1]} for k, v in stats.items()],
                              columns=["strain", "nb_sequences", "length"]).to_csv(stats_file, sep="\t", index=False)
@@ -881,6 +983,8 @@ def run_external_command(email_address, valid_list, min_percentage_identity, ses
 
             
             dict_strains = {}
+            known_stats = {}
+            summary_stats = upload_summary_stats(os.path.join(session_dir, session))
             filepaths = []
             forzip_dir = os.path.join(UPLOAD_DIR, session, "forzip")
 
@@ -947,6 +1051,8 @@ def run_external_command(email_address, valid_list, min_percentage_identity, ses
                 dict_strains[name] = strain
                 print(strain+" "+name + "\n")
                 name2 = pathlib.Path(name).stem
+                if name2 in summary_stats:
+                    known_stats[safe_strain] = summary_stats[name2]
                 country = countries[name2] 
                 countries[strain] = country
                 
@@ -960,7 +1066,7 @@ def run_external_command(email_address, valid_list, min_percentage_identity, ses
                         country = countries.get(strain, "")
                         f.write(f"{strain}\t{country}\t\t\n")
                 os.chmod(metadata_file, 0o644)
-            annotate_project_genomes(os.path.join(session_dir, session))
+            annotate_project_genomes(os.path.join(session_dir, session), known_stats=known_stats)
 
     elif valid_list and valid_list.count(",") + 1 > 1:
 
@@ -1063,6 +1169,12 @@ def run_external_command(email_address, valid_list, min_percentage_identity, ses
 
                                 dict_strains[accession] = safe_strain
         
+        known_stats = {}
+        for accession, strain in dict_strains.items():
+            ncbi_stats = ncbi_summary_stats(accession)
+            if ncbi_stats:
+                known_stats[strain] = ncbi_stats
+
         genomes_dir = os.path.join(session_dir, session, "genomes", "genomes")
         subprocess.run(['perl', 'GetSequences.pl', '-i', genomes_dir], check=True)
 
@@ -1074,7 +1186,7 @@ def run_external_command(email_address, valid_list, min_percentage_identity, ses
                     country = countries.get(accession, "")
                     f.write(f"{strain}\t{country}\t\t\n")
             os.chmod(metadata_file, 0o644)
-        annotate_project_genomes(os.path.join(session_dir, session))
+        annotate_project_genomes(os.path.join(session_dir, session), known_stats=known_stats)
 
     try:
         script_path = os.path.join(os.path.dirname(__file__), "PanExplorer_galaxy_bioblend.py")

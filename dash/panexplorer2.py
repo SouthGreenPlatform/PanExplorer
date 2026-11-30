@@ -5280,6 +5280,36 @@ def read_pangenome_software(project_dir):
         return None
 
 
+def _genbank_record_lengths(path):
+    """[(LOCUS name, length in bp)] of the records of a GenBank file (.gb, or gzipped .gbff.gz).
+    The length is that of the ORIGIN sequence when there is one, else the LOCUS size: the LOCUS lines of some
+    uploaded files were corrupted at submission ("72SCIR234gbff20253 bp"), which made the size unreadable."""
+    import gzip
+    opener = gzip.open if str(path).endswith(".gz") else open
+    records = []
+    name, locus_len, seq_len, in_seq = None, 0, 0, False
+    with opener(path, "rt", errors="replace") as fh:
+        for line in fh:
+            if in_seq:
+                if line.startswith("//"):
+                    in_seq = False
+                else:
+                    seq_len += sum(1 for c in line if c.isalpha())
+                continue
+            if line.startswith("LOCUS"):
+                if name is not None:
+                    records.append((name, seq_len if seq_len > 0 else locus_len))
+                parts = line.split()
+                name = parts[1] if len(parts) > 1 else ""
+                m = re.match(r"^LOCUS\s+\S+\s+(\d+)\s+bp", line)
+                locus_len, seq_len = (int(m.group(1)) if m else 0), 0
+            elif line.startswith("ORIGIN"):
+                in_seq = True
+    if name is not None:
+        records.append((name, seq_len if seq_len > 0 else locus_len))
+    return records
+
+
 def genome_assembly_stats(project_dir, strains):
     """{strain: (number of sequences, total length in bp)} read from the GenBank files of the project
     (original .gbff.gz if available, else .gb, else .gff sequence-region lines / max coordinates).
@@ -5292,7 +5322,9 @@ def genome_assembly_stats(project_dir, strains):
         if os.path.exists(f):
             try:
                 df = pd.read_csv(f, sep="\t", dtype={"strain": str})
-                stats = {r.strain: (int(r.nb_sequences), int(r.length)) for r in df.itertuples() if r.nb_sequences > 0}
+                # rows with a null length (unreadable LOCUS size) are considered as missing and computed again
+                stats = {r.strain: (int(r.nb_sequences), int(r.length)) for r in df.itertuples()
+                         if r.nb_sequences > 0 and r.length > 0}
             except Exception:
                 stats = {}
             break
@@ -5310,13 +5342,8 @@ def genome_assembly_stats(project_dir, strains):
                 continue
             try:
                 if kind in ("gbff.gz", "gb"):
-                    opener = gzip.open if kind == "gbff.gz" else open
-                    with opener(f, "rt", errors="replace") as fh:
-                        for line in fh:
-                            if line.startswith("LOCUS"):
-                                m = re.search(r"\s(\d+)\s+bp", line)
-                                nb += 1
-                                total += int(m.group(1)) if m else 0
+                    lengths = _genbank_record_lengths(f)
+                    nb, total = len(lengths), sum(l for _, l in lengths)
                 else:
                     regions, maxpos = {}, {}
                     with open(f, errors="replace") as fh:
@@ -5334,9 +5361,9 @@ def genome_assembly_stats(project_dir, strains):
             except Exception as e:
                 print("Could not read genome statistics of", strain, ":", e)
                 nb, total = 0, 0
-            if nb:
+            if nb and total:
                 break
-        if nb:
+        if nb and total:
             stats[strain] = (nb, total)
     rows = [{"strain": k, "nb_sequences": v[0], "length": v[1]} for k, v in stats.items()]
     for f in cache_files:
@@ -14811,12 +14838,10 @@ def _locus_lengths(project_dir, strain):
     f = os.path.join(project_dir, "genomes", "genomes", str(strain) + ".gb")
     lengths = {}
     if os.path.exists(f):
-        with open(f, errors="replace") as fh:
-            for line in fh:
-                if line.startswith("LOCUS"):
-                    m = re.search(r"^LOCUS\s+(\S+)\s+(\d+)\s+bp", line)
-                    if m:
-                        lengths[m.group(1)] = int(m.group(2))
+        try:
+            lengths = {name: length for name, length in _genbank_record_lengths(f) if length > 0}
+        except Exception as e:
+            logger.warning("Could not read the sequence lengths of %s: %s", f, e)
     return lengths
 
 
