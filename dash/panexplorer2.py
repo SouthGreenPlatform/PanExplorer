@@ -501,6 +501,9 @@ scoary_exe = conf.get("scoary_exe") or "scoary2"
 SECRET_KEY = conf.get("secret_key") or secrets.token_hex(32) or secrets.token_hex(32)
 WEB_URL = conf.get("web_url") or "localhost:8050"
 tmp_dir = conf.get("tmp_dir") or "tmp"
+# sizes proposed for the minimal size of the segments (tab Segments), same list as generateNodePAVfromGFA.pl
+SEGMENTS_MIN_LENGTH_STEPS = [10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000]
+SEGMENTS_MIN_LENGTH_DEFAULT = 100   # bp, default value of the slider
 
 # ---------- DB helpers ----------
 def init_db():
@@ -1387,6 +1390,7 @@ def load_project_preview(proj_title):
                                 ),
                             ]),
 
+                            html.Div(id='genes_chromosome_warning'),
                             html.Div(id='pav_controls_container', style={"display": "flex","alignItems": "center", "gap": "10px"},children=[
 
                                 html.Div([
@@ -1398,7 +1402,13 @@ def load_project_preview(proj_title):
                                             style={'width': '290px'},
                                             multi=False
                                         ),  
-                                    ], style={'display': 'inline-block', 'margin-right': '10px','width':'290px'}),                                
+                                    ], style={'display': 'inline-block', 'margin-right': '10px','width':'290px'}),
+                                # chromosome of the reference genome (PAV matrix + circos), shown only if the
+                                # reference has several chromosomes
+                                html.Div(id='genes_circos_chromosome_container', style={'display': 'none'}, children=[
+                                    html.Label("Chromosome of the reference:"),
+                                    dcc.Dropdown(id='genes_circos_chromosome', clearable=False, style={"width": "200px"}),
+                                ]),                                
                                 html.Div([
                                     html.Label("Colorize PAV heatmap by:"),
                                     dcc.Dropdown(
@@ -1823,11 +1833,8 @@ def load_project_preview(proj_title):
                                                                                                     'marginRight': '6px'}),
                                                                                                 html.Span("Strain-specific genes", id="circos_legend", style={'marginRight': '20px'}),
                                                                                         ]),
-                                                                                        html.Div(id='genes_circos_chromosome_container', style={'display': 'none'}, children=[
-                                                                                            html.Label("Chromosome:", style={"marginRight": "10px", "fontWeight": "bold"}),
-                                                                                            dcc.Dropdown(id='genes_circos_chromosome', clearable=False, style={"width": "220px"}),
-                                                                                            html.Small(id='genes_circos_mode', style={"color": "grey", "marginLeft": "10px"}),
-                                                                                        ]),
+                                                                                        # (the choice of the chromosome is now above the PAV matrix, next to "Order gene clusters by")
+                                                                                        html.Small(id='genes_circos_mode', style={"color": "grey"}),
                                                                                         html.Div(
                                                                                                     [
                                                                                                         html.Span(
@@ -2223,13 +2230,6 @@ html.Div(id='genes-cog-results', style={'display': 'none'}, children=[
                 ]),
                 dcc.Tab(label='Segments (Pangenome graph)', id='tab_segments', style=marker_tab_style,  selected_style=marker_tab_selected_style, className='marker-tab', selected_className='marker-tab--selected', children=[
                     html.Br(),
-                    # chromosome of the reference (shown only if the reference has several chromosomes)
-                    html.Div(id='segments_chromosome_container', style={'display': 'none'}, children=[
-                        html.Label("Chromosome of the reference genome:", style={"marginRight": "10px", "fontWeight": "bold"}),
-                        dcc.Dropdown(id='segments_chromosome', clearable=False, style={"width": "250px"}),
-                        html.Small("Segments (PAV matrix, upset plot, statistics, tables and circos) are computed on this chromosome.",
-                                   style={"color": "grey", "marginLeft": "10px"}),
-                    ]),
 
                      
 
@@ -2245,6 +2245,9 @@ html.Div(id='genes-cog-results', style={'display': 'none'}, children=[
                                             dbc.CardBody(
                                                 [
                                                     html.H2("158", id='nb_of_segments', style={"fontSize": "42px","fontWeight": "bold","color": "#10B981"}),
+                                                    # changes at each computation of the segments (Display graphes, chromosome, size):
+                                                    # triggers the tables, circos, statistics and controls of the tab Segments
+                                                    dcc.Store(id='segments_version'),
                                                     html.Div("Segments/Nodes (Pangenome size)")
                                                 ],
                                                 style={"textAlign": "center"}
@@ -2261,7 +2264,7 @@ html.Div(id='genes-cog-results', style={'display': 'none'}, children=[
                                             dbc.CardBody(
                                                 [
                                                     html.H2("158", id='nb_of_edges', style={"fontSize": "42px","fontWeight": "bold","color": "#EF4444"}),
-                                                    html.Div("Edges/Links")
+                                                    html.Div("Edges/Links (whole graph)")
                                                 ],
                                                 style={"textAlign": "center"}
                                             ),
@@ -2295,6 +2298,23 @@ html.Div(id='genes-cog-results', style={'display': 'none'}, children=[
                                     inline=True,
                                     className="pe-radio-group"
                                 ),
+                                # chromosome of the reference (shown only if the reference has several chromosomes):
+                                # segments (PAV matrix, upset plot, statistics, tables and circos) computed on it
+                                html.Div(id='segments_chromosome_container', style={'display': 'none'}, children=[
+                                    html.Label("Chromosome of the reference:", style={"marginLeft": "20px", "marginRight": "8px"}),
+                                    dcc.Dropdown(id='segments_chromosome', clearable=False, style={"width": "200px"}),
+                                ]),
+                                # minimal size of the segments, the same for the whole pangenome (all chromosomes)
+                                html.Div(style={"display": "flex", "alignItems": "center"}, children=[
+                                    html.Label("Min. segment size (bp):", style={"marginLeft": "20px", "marginRight": "8px"},
+                                               title="Segments shorter than this size are ignored, on all the chromosomes. "
+                                                     "A smaller size gives more segments (longer computation and display)."),
+                                    html.Div(dcc.Slider(id='segments_min_length', min=0, max=len(SEGMENTS_MIN_LENGTH_STEPS) - 1, step=None,
+                                                        value=SEGMENTS_MIN_LENGTH_STEPS.index(SEGMENTS_MIN_LENGTH_DEFAULT), included=False,
+                                                        marks={i: (f"{s // 1000}k" if s >= 1000 else str(s))
+                                                               for i, s in enumerate(SEGMENTS_MIN_LENGTH_STEPS)}),
+                                             style={"width": "360px", "paddingTop": "18px"}),
+                                ]),
                             ]), 
                             
 
@@ -2410,7 +2430,7 @@ html.Div(id='genes-cog-results', style={'display': 'none'}, children=[
                                         [
                                             dbc.CardBody(
                                                 [
-                                                    html.Div("Pangenome Segment Projection onto the Reference Genome"),
+                                                    html.Div("Pangenome Segment Projection onto the Reference Genome", id='circos_segments_title'),
                                                     html.Div([
                                                         html.Span(style={'display': 'inline-block','width': '10px','height': '10px','backgroundColor': "#20A277",'borderRadius': '3px','marginRight': '6px'}),
                                                         html.Span("Forward segments", style={'marginRight': '20px'}),
@@ -4993,6 +5013,173 @@ def _filter_vcf_python(vcf_file, samples, out_vcf):
     return nb
 
 
+###############################################################################
+# Cache shared between sessions. Each click on "Display graphes" creates a new session id, so the
+# results of the slow steps (plink2 on the VCF, parsing of the SNPs, generateNodePAVfromGFA.pl,
+# GetSyntenicBlocks.pl) were recomputed at every click although their inputs had not changed.
+# They are now stored once in <tmp>/shared_cache, keyed by their inputs (files: path + size +
+# modification time; selected genomes; parameters; version of the script), and hard-linked (copied
+# if hard links are not possible) to the files of the new session.
+# Files restored from the cache must never be rewritten in place (they are hard links): the code
+# that (re)creates them removes them first (_unlink_quiet).
+###############################################################################
+SHARED_CACHE_DIR = os.path.join(tmp_dir, "shared_cache")
+SHARED_CACHE_MAX_GB = 10   # oldest entries removed beyond this size
+
+
+def _file_signature(path):
+    try:
+        st = os.stat(path)
+        return [os.path.abspath(path), st.st_size, st.st_mtime]
+    except OSError:
+        return None
+
+
+def _shared_cache_key(*parts):
+    import hashlib
+    return hashlib.sha1(json.dumps(parts, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+
+
+def _unlink_quiet(path):
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def _link_or_copy(src_file, dst_file):
+    _unlink_quiet(dst_file)
+    try:
+        os.link(src_file, dst_file)
+    except OSError:
+        shutil.copyfile(src_file, dst_file)
+
+
+def _shared_cache_touch(key):
+    try:
+        with open(os.path.join(SHARED_CACHE_DIR, key + ".used"), "w") as fh:
+            fh.write(str(time_module.time()))
+    except OSError:
+        pass
+
+
+def _shared_cache_restore(key, prefix):
+    """Files of the cache entry <key> linked to <prefix><suffix>. True if the entry exists."""
+    manifest = os.path.join(SHARED_CACHE_DIR, key + ".manifest.json")
+    try:
+        with open(manifest) as fh:
+            suffixes = json.load(fh)
+        cached = [os.path.join(SHARED_CACHE_DIR, f"{key}.{i}") for i in range(len(suffixes))]
+        if not all(os.path.exists(f) for f in cached):
+            return False
+        for f, suffix in zip(cached, suffixes):
+            _link_or_copy(f, prefix + suffix)
+        _shared_cache_touch(key)
+        return True
+    except Exception:
+        return False
+
+
+def _shared_cache_store(key, prefix, suffixes):
+    """<prefix><suffix> files stored in the cache entry <key> (missing files are skipped)."""
+    try:
+        os.makedirs(SHARED_CACHE_DIR, exist_ok=True)
+        stored = []
+        for suffix in suffixes:
+            f = prefix + suffix
+            if not os.path.exists(f):
+                continue
+            dst = os.path.join(SHARED_CACHE_DIR, f"{key}.{len(stored)}")
+            _link_or_copy(f, dst + ".tmp")
+            os.replace(dst + ".tmp", dst)
+            stored.append(suffix)
+        if not stored:
+            return
+        with open(os.path.join(SHARED_CACHE_DIR, key + ".manifest.json.tmp"), "w") as fh:
+            json.dump(stored, fh)
+        os.replace(os.path.join(SHARED_CACHE_DIR, key + ".manifest.json.tmp"),
+                   os.path.join(SHARED_CACHE_DIR, key + ".manifest.json"))
+        _shared_cache_touch(key)
+        _shared_cache_prune()
+    except Exception as e:
+        logger.warning("Could not store results in the shared cache: %s", e)
+
+
+def _shared_cache_get_json(key):
+    try:
+        with open(os.path.join(SHARED_CACHE_DIR, key + ".json")) as fh:
+            value = json.load(fh)
+        _shared_cache_touch(key)
+        return value
+    except Exception:
+        return None
+
+
+def _shared_cache_put_json(key, value):
+    try:
+        os.makedirs(SHARED_CACHE_DIR, exist_ok=True)
+        f = os.path.join(SHARED_CACHE_DIR, key + ".json")
+        with open(f + ".tmp", "w") as fh:
+            json.dump(value, fh)
+        os.replace(f + ".tmp", f)
+        _shared_cache_touch(key)
+    except Exception as e:
+        logger.warning("Could not store a value in the shared cache: %s", e)
+
+
+def _shared_cache_prune():
+    """Removes the least recently used entries when the cache exceeds SHARED_CACHE_MAX_GB."""
+    try:
+        sizes, used = {}, {}
+        for name in os.listdir(SHARED_CACHE_DIR):
+            f = os.path.join(SHARED_CACHE_DIR, name)
+            key = name.split(".", 1)[0]
+            try:
+                st = os.stat(f)
+            except OSError:
+                continue
+            sizes[key] = sizes.get(key, 0) + st.st_size
+            if name.endswith(".used"):
+                used[key] = st.st_mtime
+        total = sum(sizes.values())
+        limit = SHARED_CACHE_MAX_GB * 1024 ** 3
+        for key in sorted(sizes, key=lambda k: used.get(k, 0)):
+            if total <= limit:
+                break
+            for name in os.listdir(SHARED_CACHE_DIR):
+                if name.split(".", 1)[0] == key:
+                    _unlink_quiet(os.path.join(SHARED_CACHE_DIR, name))
+            total -= sizes[key]
+    except Exception as e:
+        logger.warning("Could not prune the shared cache: %s", e)
+
+
+def _vcf_cache_key(vcf_file, what):
+    """Cache key of a result computed from the VCF of the selected genomes (<session>.selected_genomes.vcf):
+    based on its .key file (source VCF + selected genomes), None if there is no .key file."""
+    try:
+        with open(vcf_file + ".key") as fh:
+            return _shared_cache_key(what, fh.read())
+    except OSError:
+        return None
+
+
+class _StepTimer:
+    """Durations of the steps of a long callback, written in one line of the logs."""
+    def __init__(self, label):
+        self.label = label
+        self.t0 = self.t = time_module.time()
+        self.steps = []
+
+    def step(self, name):
+        now = time_module.time()
+        self.steps.append(f"{name} {now - self.t:.1f}s")
+        self.t = now
+
+    def done(self):
+        logger.warning("%s: %.1f s (%s)", self.label, time_module.time() - self.t0, ", ".join(self.steps))
+
+
 def _filter_vcf_of_selected_genomes(vcf_file, samples_file, out_prefix):
     """<out_prefix>.vcf = variants of the selected genomes used by the tab SNPs (bi-allelic, no missing data).
     Computed with plink2, reused when neither the VCF nor the selection of genomes have changed
@@ -5011,6 +5198,12 @@ def _filter_vcf_of_selected_genomes(vcf_file, samples_file, out_prefix):
     for f in (out_vcf, key_file):
         if os.path.exists(f):
             os.remove(f)
+    cache_key = _shared_cache_key("vcf_selected_genomes_v1", key)
+    if _shared_cache_restore(cache_key, out_prefix):
+        with open(key_file, "w") as fh:
+            fh.write(key)
+        logger.warning("VCF of the selected genomes reused (shared cache): plink2 not run")
+        return out_vcf
     cmd_args = [
         plink2_exe, "--vcf", vcf_file,
         "--keep", samples_file,
@@ -5041,6 +5234,7 @@ def _filter_vcf_of_selected_genomes(vcf_file, samples_file, out_prefix):
     logger.warning("Filtering of the VCF for the selected genomes: %.1f s", time_module.time() - t0)
     with open(key_file, "w") as fh:
         fh.write(key)
+    _shared_cache_store(cache_key, out_prefix, [".vcf"])
     return out_vcf
 
 
@@ -5104,6 +5298,8 @@ def _gfa_chromosomes(gfa_file):
 #   - all chromosomes: genes, or densities of genes per window for large genomes with several chromosomes
 #     (tens of thousands of genes of a few kb on chromosomes of tens of Mb cannot be drawn individually).
 GENES_CIRCOS_DENSITY_MIN_LENGTH = 20_000_000   # bp, total length of the reference
+# one chromosome selected: densities too beyond this length (genes of ~1 kb are much less than a pixel)
+GENES_CIRCOS_SINGLE_DENSITY_MIN_LENGTH = 10_000_000
 GENES_CIRCOS_DENSITY_MIN_ITEMS = 20000         # genes in a track
 GENES_CIRCOS_NB_WINDOWS = 300                  # windows over the whole genome in density mode
 
@@ -5153,10 +5349,15 @@ def _genes_circos_display(session, layout, tracks, chromosome=None):
     def mark(items):
         return [dict(item, _display=True) for item in items]
 
-    total = sum(int(float(b.get("len") or 0)) for b in blocks)
-    n_items = max([len(t["data"]) for t in full_tracks if t] + [0])
-    density = (chromosome == "all" and len(blocks) > 1
-               and (total > GENES_CIRCOS_DENSITY_MIN_LENGTH or n_items > GENES_CIRCOS_DENSITY_MIN_ITEMS))
+    shown_blocks = blocks if chromosome == "all" else [b for b in blocks if str(b.get("id")) == chromosome]
+    shown_ids = {str(b.get("id")) for b in shown_blocks}
+    total = sum(int(float(b.get("len") or 0)) for b in shown_blocks)
+    n_items = max([sum(1 for i in t["data"] if str(i.get("block_id")) in shown_ids) for t in full_tracks if t] + [0])
+    if chromosome == "all":
+        density = (len(blocks) > 1
+                   and (total > GENES_CIRCOS_DENSITY_MIN_LENGTH or n_items > GENES_CIRCOS_DENSITY_MIN_ITEMS))
+    else:
+        density = total > GENES_CIRCOS_SINGLE_DENSITY_MIN_LENGTH or n_items > GENES_CIRCOS_DENSITY_MIN_ITEMS
     window = max(1000, int(total / GENES_CIRCOS_NB_WINDOWS)) if density else None
 
     if chromosome == "all":
@@ -5178,7 +5379,7 @@ def _genes_circos_display(session, layout, tracks, chromosome=None):
                     continue
                 counts[key] = counts.get(key, 0) + 1
             data = []
-            for b in blocks:
+            for b in shown_blocks:
                 length = int(float(b.get("len") or 0))
                 for w in range((length + window - 1) // window):
                     data.append({"block_id": str(b.get("id")), "start": w * window,
@@ -5221,18 +5422,18 @@ def _segments_chromosome_choice(gfa_file, reference, requested=None):
     options = [{"label": "All chromosomes", "value": "all"}] + [{"label": c, "value": c} for c in chroms]
     if requested == "all" or requested in chroms:
         return options, requested, True
-    small = os.path.getsize(gfa_file) <= SEGMENTS_ALL_CHROMOSOMES_MAX_GFA_MB * 1024 * 1024
-    return options, ("all" if small else chroms[0]), True
+    # default: first chromosome (whatever the size of the graph)
+    return options, chroms[0], True
 
 
 def _segments_choice_file(session, reference):
     return tmp_dir + "/" + str(session) + "." + str(reference) + ".segments.chromosome.json"
 
 
-def _save_segments_chromosome_choice(session, reference, options, chromosome, show, genomes):
+def _save_segments_chromosome_choice(session, reference, options, chromosome, show, genomes, extra=None):
     try:
         with open(_segments_choice_file(session, reference), "w") as fh:
-            json.dump({"options": options, "value": chromosome, "show": bool(show), "genomes": list(genomes)}, fh)
+            json.dump(dict({"options": options, "value": chromosome, "show": bool(show), "genomes": list(genomes)}, **(extra or {})), fh)
     except Exception as e:
         logger.warning("Could not save the chromosome choice of the segments: %s", e)
 
@@ -5426,7 +5627,56 @@ def choose_reference_genome(options, cell_changed, selected_rows, row_data, curr
 
 
 # Placeholder callback to trigger (heavy) graph update — you can replace body with original update_graph function
-def _build_segments_outputs(directory, session, reference, list_sp2, specific_to, chromosome=None):
+# minimal size of the segments: automatic threshold = smallest size (among those of generateNodePAVfromGFA.pl)
+# keeping at most SEGMENTS_AUTO_MAX_SEGMENTS segments and SEGMENTS_AUTO_MAX_CELLS cells (segments x genomes)
+SEGMENTS_AUTO_MAX_SEGMENTS = 50000
+SEGMENTS_AUTO_MAX_CELLS = 500000
+SEGMENTS_MIN_LENGTH_RANGE = (10, 10000)
+
+
+def _segments_min_length_request(value):
+    """'auto' or a size in bp (bounded to SEGMENTS_MIN_LENGTH_RANGE) from the field of the tab Segments."""
+    text = str(value if value is not None else "").strip().lower().replace("bp", "").replace(" ", "")
+    if text == "":
+        return str(SEGMENTS_MIN_LENGTH_DEFAULT)
+    if text == "auto":
+        return "auto"
+    try:
+        size = int(float(text))
+    except ValueError:
+        return "auto"
+    return str(min(max(size, SEGMENTS_MIN_LENGTH_RANGE[0]), SEGMENTS_MIN_LENGTH_RANGE[1]))
+
+
+def _segments_min_length_from_controls(slider_index):
+    """Size (bp) chosen with the slider of the tab Segments (SEGMENTS_MIN_LENGTH_DEFAULT if unknown)."""
+    try:
+        return str(SEGMENTS_MIN_LENGTH_STEPS[int(slider_index)])
+    except (ValueError, IndexError, TypeError):
+        return str(SEGMENTS_MIN_LENGTH_DEFAULT)
+
+
+def _segments_scope_text(stats, chromosome):
+    """'45,566 segments > 100 bp, chromosome 1' (segments analysed), '' if unknown."""
+    if not stats or "min_length" not in stats:
+        return ""
+    where = "all chromosomes" if chromosome in (None, "", "all") else f"chromosome {chromosome}"
+    return f"{stats.get('nb_segments_kept', 0):,} segments > {stats['min_length']:,} bp, {where}"
+
+
+def _segments_min_length_arg(request, nb_genomes):
+    """Argument of generateNodePAVfromGFA.pl: a size, or auto:<maximal number of segments>."""
+    if request != "auto":
+        return request
+    return "auto:" + str(min(SEGMENTS_AUTO_MAX_SEGMENTS, SEGMENTS_AUTO_MAX_CELLS // max(1, nb_genomes)))
+
+
+# files written by generateNodePAVfromGFA.pl (<prefix>.<suffix>)
+SEGMENTS_PERL_OUTPUTS = [".stats.txt", ".node_positions.tsv", ".node_pav.tsv", ".node_pav.binary.csv",
+                         ".segments_x.txt", ".segments_y.txt"]
+
+
+def _build_segments_outputs(directory, session, reference, list_sp2, specific_to, chromosome=None, min_length=None):
     """Segments of the pangenome graph (tab "Segments"): runs generateNodePAVfromGFA.pl on the selected
     chromosome of the reference and builds the PAV matrix and upset plot of segments."""
     tab_style_segments = { 'display' : 'none'}
@@ -5437,91 +5687,62 @@ def _build_segments_outputs(directory, session, reference, list_sp2, specific_to
     upset_plot_segments = None
     nb_segments = 0
     nb_links = 0
+    seg_scope = ""
     if os.path.exists(gfa_file) and os.path.getsize(gfa_file) > 0:
 
         tab_style_segments = marker_tab_style  
         
         # chromosome of the reference to analyse (choice shown only if the reference has several chromosomes)
         options, chromosome, show = _segments_chromosome_choice(gfa_file, reference, chromosome)
-        _save_segments_chromosome_choice(session, reference, options, chromosome, show, list_sp2)
+        min_length_request = _segments_min_length_request(min_length)
+        _save_segments_chromosome_choice(session, reference, options, chromosome, show, list_sp2,
+                                         {"min_length_request": min_length_request})
         cmd_args = [
             "perl", "generateNodePAVfromGFA.pl",
             f"{directory}/pangenome.gfa",
             str(reference),
             f"{tmp_dir}/{session}.{reference}.segments",
             ",".join(list_sp2),
-            "" if chromosome == "all" else str(chromosome)
+            "" if chromosome == "all" else str(chromosome),
+            _segments_min_length_arg(min_length_request, len(list_sp2))
         ]
         dprint(cmd_args)
-        _t0 = time_module.time()
-        res = subprocess.run(cmd_args, capture_output=True, text=True)
-        logger.warning("generateNodePAVfromGFA.pl (chromosome %s): %.1f s", chromosome or "all", time_module.time() - _t0)
-        if res.returncode != 0:
-            logger.warning("generateNodePAVfromGFA.pl failed: %s", (res.stderr or "")[-2000:])
+        seg_prefix = f"{tmp_dir}/{session}.{reference}.segments"
+        seg_cache_key = _shared_cache_key("segments_v2", _file_signature(gfa_file), str(reference), list(list_sp2),
+                                          cmd_args[6:], _file_signature("generateNodePAVfromGFA.pl"))
+        # outputs of a previous chromosome removed (they may be hard links to the shared cache)
+        for _suffix in SEGMENTS_PERL_OUTPUTS + [".stats.json"]:
+            _unlink_quiet(seg_prefix + _suffix)
+        if _shared_cache_restore(seg_cache_key, seg_prefix):
+            logger.warning("Segments (chromosome %s) reused (shared cache): generateNodePAVfromGFA.pl not run", chromosome or "all")
+        else:
+            _t0 = time_module.time()
+            res = subprocess.run(cmd_args, capture_output=True, text=True)
+            logger.warning("generateNodePAVfromGFA.pl (chromosome %s): %.1f s", chromosome or "all", time_module.time() - _t0)
+            if res.returncode != 0:
+                logger.warning("generateNodePAVfromGFA.pl failed: %s", (res.stderr or "")[-2000:])
+            else:
+                _shared_cache_store(seg_cache_key, seg_prefix, SEGMENTS_PERL_OUTPUTS)
 
+        # stats.txt: segments and links of the whole graph [, segments kept, size threshold, auto/fixed, kept length]
+        seg_stats = {"min_length_request": min_length_request}
         with open(tmp_dir +"/"+str(session) + "." + str(reference)+".segments.stats.txt",'r') as file:
             for line in file:
-                infos = line.split(",")
+                infos = line.strip().split(",")
                 nb_segments = infos[0]
                 nb_links = infos[1]
+                seg_stats.update({"nb_segments_graph": int(infos[0]), "nb_links_graph": int(infos[1])})
+                if len(infos) >= 6:
+                    seg_stats.update({"nb_segments_kept": int(infos[2]), "min_length": int(infos[3]),
+                                      "min_length_mode": infos[4], "kept_length": int(infos[5])})
+        _save_segments_chromosome_choice(session, reference, options, chromosome, show, list_sp2, seg_stats)
+        seg_scope = _segments_scope_text(seg_stats, chromosome)
+        if seg_scope:
+            seg_scope = " (" + seg_scope + ")"
 
 
-        x_segments = []
-        y_segments = []
-        dict_segments_x = {}
-        dict_segments_y = {}
-        with open(tmp_dir +"/"+str(session) + "." + str(reference)+".segments.segments_x.txt",'r') as file:
-            for line in file:
-                text = line.strip()
-                text2 = text.rstrip(text[-1])
-                infos = text2.split("###")
-                dict_segments_x[infos[0]] = infos[1]
-
-
-        with open(tmp_dir +"/"+str(session) + "." +str(reference)+".segments.segments_y.txt",'r') as file:
-            for line in file:
-                text = line.strip()
-                text2 = text.rstrip(text[-1])
-                infos = text2.split("###")
-                dict_segments_y[infos[0]] = infos[1]
-
-
-        #x_segments = [0,10,None,20,30,None,40,50,None]
-        #y_segments = [2,2,None,6,6,None,80,80,None]
-
-
-        for key in dict_segments_x.keys():
-            if key in dict_segments_y:
-                sample = key
-                x_segments = dict_segments_x[key].split(",")
-                for i in range(0, len(x_segments)):
-                    if x_segments[i] != 'None':
-                        x_segments[i] = int(x_segments[i])
-                    else:
-                        x_segments[i] = None
-
-                y_segments = dict_segments_y[key].split(",")
-                for i in range(0, len(y_segments)):
-                    if y_segments[i] != 'None':
-                        y_segments[i] = int(y_segments[i])
-                    else:
-                        y_segments[i] = None
-
-                x_segments3 = np.array(x_segments)
-                x_segments = x_segments3 
-                y_segments3 = np.array(y_segments)
-                y_segments = y_segments3 
-
-
-                graph_gfa.add_trace(go.Scatter(
-                    x=x_segments,
-                    y=y_segments,
-                    mode='lines',
-                    name=key,
-                    line=dict(width=25),
-                    #hoverinfo='skip'
-                ))
-
+        # (the "graph_gfa" figure built here from segments_x.txt / segments_y.txt was never displayed:
+        # its Output is commented out; removed to save time)
         scoary_table2 = []
         scoary_output_file2 = tmp_dir + "/" + str(session) + ".scoary_results2.txt"
         if specific_to is not None and len(specific_to) > 0:
@@ -5632,7 +5853,7 @@ def _build_segments_outputs(directory, session, reference, list_sp2, specific_to
             graph_gfa2.update_yaxes(title_text="-log10(pvalues)", row=2, col=1)
             graph_gfa2.update_yaxes(tickmode="linear", row=1, col=1)
             graph_gfa2.update_layout(height=900)
-            graph_gfa2.update_layout(title='Presence/absence matrix of segments in the pangenome graph. <br>Segments are ordered according to their position in the reference genome. The color scale is symlog transformed (base 10) of the segment size. <br>Pan-GWAS results are shown below the PAV matrix.')
+            graph_gfa2.update_layout(title='Presence/absence matrix of segments in the pangenome graph' + seg_scope + '. <br>Segments are ordered according to their position in the reference genome. The color scale is symlog transformed (base 10) of the segment size. <br>Pan-GWAS results are shown below the PAV matrix.')
 
         else:
 
@@ -5648,7 +5869,7 @@ def _build_segments_outputs(directory, session, reference, list_sp2, specific_to
                     hoverongaps = False))
             graph_gfa2.update_yaxes(autorange="reversed",tickmode="linear")
             graph_gfa2.update_layout(
-                title='Presence/absence matrix of segments in the pangenome graph. <br>Segments are ordered according to their position in the reference genome. The color scale is symlog transformed (base 10) of the segment size.',
+                title='Presence/absence matrix of segments in the pangenome graph' + seg_scope + '. <br>Segments are ordered according to their position in the reference genome. The color scale is symlog transformed (base 10) of the segment size.',
             )
 
 
@@ -5759,11 +5980,12 @@ def _build_segments_outputs(directory, session, reference, list_sp2, specific_to
     State('pav_search_mode','value'),
     State('pav_search_combine','value'),
     State('segments_chromosome','value'),
+    State('segments_min_length','value'),
 
     background=True,
     prevent_initial_call=True
 )
-def trigger_heavy_update(reference,ordering,colorizing,colorizing_labels,proj_title,url,n_clicks,specific_to,cluster_search,bedfile,metadata_table,current_layout,current_tracks,chromosome, minimal_size_block, search_type='keyword', search_mode='highlight', search_combine='or', segments_chromosome=None):
+def trigger_heavy_update(reference,ordering,colorizing,colorizing_labels,proj_title,url,n_clicks,specific_to,cluster_search,bedfile,metadata_table,current_layout,current_tracks,chromosome, minimal_size_block, search_type='keyword', search_mode='highlight', search_combine='or', segments_chromosome=None, segments_min_length=None):
     if not proj_title:
         return "No project."
     row = query_db("SELECT path FROM projects WHERE title = ?", (proj_title,), one=True)
@@ -5782,6 +6004,7 @@ def trigger_heavy_update(reference,ordering,colorizing,colorizing_labels,proj_ti
 
     session = str(uuid.uuid4())
 
+    _timer = _StepTimer("Display graphes")
     dprint("Initialisation of dataframes")
 
     df,df_metadata,df_ANI,merged_with_positions,list_species,list_continent,list_organisms,karyotype_dict_list,dict_list_gene_plus,dict_list_gene_minus,df_matrix = init_dataframes(path)
@@ -6305,6 +6528,7 @@ def trigger_heavy_update(reference,ordering,colorizing,colorizing_labels,proj_ti
     #     )
     # )
 
+    _timer.step("genes (tables, upset, PAV heatmap)")
     #######################
     # Defense systems
     #######################
@@ -6589,6 +6813,7 @@ def trigger_heavy_update(reference,ordering,colorizing,colorizing_labels,proj_ti
 
 
 
+    _timer.step("ANI/COG/KEGG")
     ############################################################
     # Calculate coordinates of core-genes for macrosynteny
     ############################################################
@@ -6630,10 +6855,28 @@ def trigger_heavy_update(reference,ordering,colorizing,colorizing_labels,proj_ti
     
 
     if validate_session_id(session) and is_string_without_special_character(chromosome) and int(minimal_size_block):
-        subprocess.run(
-            ["perl" , "GetSyntenicBlocks.pl", selection_dir, tmp_dir + "/" + str(session) + ".core_genes.txt", tmp_dir + "/" + str(session) + ".syntenic_blocks.txt", str(minimal_size_block), str(chromosome)],
-            check=True
-        )
+        synteny_prefix = tmp_dir + "/" + str(session) + ".syntenic_blocks.txt"
+        try:
+            import hashlib
+            with open(tmp_dir + "/" + str(session) + ".core_genes.txt", "rb") as fh:
+                core_genes_md5 = hashlib.md5(fh.read()).hexdigest()
+            synteny_cache_key = _shared_cache_key(
+                "synteny_v1", core_genes_md5, str(minimal_size_block), str(chromosome),
+                [_file_signature(directory + "/genomes/genomes/" + sp + ".ptt") for sp in list_of_species_macrosyneny],
+                _file_signature("GetSyntenicBlocks.pl"))
+        except Exception as e:
+            logger.warning("No shared cache for the syntenic blocks: %s", e)
+            synteny_cache_key = None
+        if synteny_cache_key and _shared_cache_restore(synteny_cache_key, synteny_prefix):
+            logger.warning("Syntenic blocks reused (shared cache): GetSyntenicBlocks.pl not run")
+        else:
+            subprocess.run(
+                ["perl" , "GetSyntenicBlocks.pl", selection_dir, tmp_dir + "/" + str(session) + ".core_genes.txt", synteny_prefix, str(minimal_size_block), str(chromosome)],
+                check=True
+            )
+            if synteny_cache_key:
+                _shared_cache_store(synteny_cache_key, synteny_prefix,
+                                    [f[len(synteny_prefix):] for f in sorted(glob.glob(glob.escape(synteny_prefix) + "*"))])
 
     # add the prefix haplo to indexes
     #haplotype_freq_df.index = [f"haplo{i+1}" for i in range(len(haplotype_freq_df))]
@@ -6659,6 +6902,7 @@ def trigger_heavy_update(reference,ordering,colorizing,colorizing_labels,proj_ti
                                 #color_continuous_midpoint=2
                                 )
 
+    _timer.step("macrosynteny")
     ##############################################################################################
     # VNTR table / MLVA
     ##############################################################################################
@@ -6831,11 +7075,13 @@ def trigger_heavy_update(reference,ordering,colorizing,colorizing_labels,proj_ti
     fig_cross_entropy = empty_figure()
 
 
+    _timer.step("VNTR + SNPs")
     #############################################################################################
     # GFA viewer
     #############################################################################################
     tab_style_segments, node_names, graph_gfa2, upset_plot_segments, nb_segments, nb_links = _build_segments_outputs(
-        directory, session, reference, list_sp2, specific_to, segments_chromosome)
+        directory, session, reference, list_sp2, specific_to, segments_chromosome,
+        _segments_min_length_from_controls(segments_min_length))
 
     dprint("ok5")
     
@@ -6879,6 +7125,8 @@ def trigger_heavy_update(reference,ordering,colorizing,colorizing_labels,proj_ti
 
     nb_genomes = str(len(list_sp2))
     
+    _timer.step("segments + tables")
+    _timer.done()
     dprint("ok6")
     return "",nb_genomes, str(nb_pangenes),str(nb_coregenes), str(nb_specific_genes),nb_genomes,nb_segments,nb_links,nb_of_vntr,nb_genomes,nb_of_snps,nb_genomes,fig,upset_plot,table_pangenes,columnDefs3,table_cluster1,columnDefs3,table_cluster2,columnDefs3,fig_ANI,fig_gene,fig_pie,fig_COG2,fig_modules,fig_pathways,fig_rarefaction,*_genes_circos_display(session, current_layout, current_tracks),reference, graph_macrosynteny, clinker, mlva_table, graph_mlva, fig_scatter, "", "", {'display': 'block'}, fig_VCF, fig_snmf, fig_cross_entropy, graph_gfa2, node_names, '', tab_style_segments, tab_style_repeats, tab_style_snps, tab_style_ani,tab_style_defense, session,list_metadata_columns + ['Population as defined by sNMF'],list_metadata_columns + ['Population as defined by sNMF'],list_metadata_columns + ['HierarchicalClustering'], empty_figure(),empty_figure(),nb_of_clusters,nb_of_selected_clusters,nb_of_selected_clusters2,circos_legend,circos_legend2, pcoa, table_clustering_assignation,upset_plot_segments,fig_defense
 
@@ -7955,21 +8203,33 @@ def apply_pav_search_to_tables_and_circos(n_search, search_mode, session, proj_t
     State('pav_search_type', 'value'),
     Input('pav_search_mode', 'value'),
     State('pav_search_combine', 'value'),
+    Input('genes_circos_chromosome', 'value'),
     prevent_initial_call=True    
 )
-def heatmap_PAV_callback(proj_title,session,ordering,metadata_table,reference,colorizing_labels,cluster_search,bedfile,colorizing,highlight_button,search_type,search_mode,search_combine):
+def heatmap_PAV_callback(proj_title,session,ordering,metadata_table,reference,colorizing_labels,cluster_search,bedfile,colorizing,highlight_button,search_type,search_mode,search_combine,genes_chromosome=None):
     if not proj_title or not session:
         raise PreventUpdate
+    if ctx.triggered_id == 'genes_circos_chromosome':
+        # the dropdown is also (re)filled after each "Display graphes": nothing to redraw if the heatmap
+        # already shows this chromosome
+        try:
+            with open(tmp_dir + "/" + str(session) + ".pav_heatmap.chromosome") as fh:
+                if fh.read().strip() == str(genes_chromosome or "all"):
+                    raise PreventUpdate
+        except OSError:
+            pass
     no_search = not (cluster_search or '').strip() and not (bedfile or '').strip()
     # switching Highlight/Filter without any search: nothing to redraw
     if ctx.triggered_id == 'pav_search_mode' and no_search:
         raise PreventUpdate
     return heatmap_PAV(proj_title,session,ordering,metadata_table,reference,colorizing_labels,cluster_search,bedfile,colorizing,highlight_button,
-                       search_type=search_type, search_mode=search_mode, search_combine=search_combine, return_status=True)
+                       search_type=search_type, search_mode=search_mode, search_combine=search_combine, return_status=True,
+                       chromosome=genes_chromosome or "all")
 
 
 def heatmap_PAV(proj_title,session,ordering,metadata_table,reference,colorizing_labels,cluster_search,bedfile,colorizing,highlight_button,
-                search_type='keyword', search_mode='highlight', search_combine='or', search_recluster=True, return_status=False):
+                search_type='keyword', search_mode='highlight', search_combine='or', search_recluster=True, return_status=False,
+                chromosome=None):
     """Builds the gene PAV heatmap. Also called directly (not as a callback) by apply_selection_in_PAV and
     trigger_heavy_update. With return_status=True, returns (figure, status text of the search)."""
     if not proj_title:
@@ -8233,6 +8493,28 @@ def heatmap_PAV(proj_title,session,ordering,metadata_table,reference,colorizing_
         search_res2 = pd.DataFrame(sorted(search_ids), columns=['ClutserID']).to_dict('records')
 
     ##############################################
+    # chromosome of the reference: only the clusters with a gene of the reference on this chromosome
+    ##############################################
+    if chromosome is None:
+        chromosome = _load_genes_circos_state(session).get("chromosome", "all")
+    chromosome_filter = chromosome not in (None, "", "all")
+    try:
+        with open(tmp_dir + "/" + str(session) + ".pav_heatmap.chromosome", "w") as fh:
+            fh.write(str(chromosome or "all"))
+    except Exception:
+        pass
+    if chromosome_filter:
+        df_pos_chrom = merged_with_positions2[merged_with_positions2["block_id"].astype(str) == str(chromosome)]
+        ids_on_chrom = set(_pav_cluster_ids(df_pos_chrom["name"]).dropna().tolist())
+        df2 = df2[_pav_cluster_ids(df2["ClutserID"]).isin(ids_on_chrom).values].copy()
+        cluster_names = df2["ClutserID"].astype(str).tolist()
+        if len(df2) == 0:
+            fig = go.Figure()
+            fig.update_layout(title_text=f'Presence/Absence Variation (PAV) matrix of genes — no gene cluster on chromosome {chromosome} of the reference',
+                              xaxis={'visible': False}, yaxis={'visible': False})
+            return (fig, search_status) if return_status else fig
+
+    ##############################################
     # filter mode: keep only the matching clusters
     ##############################################
     if search_filter:
@@ -8316,7 +8598,7 @@ def heatmap_PAV(proj_title,session,ordering,metadata_table,reference,colorizing_
         
 
         pvalues_list = merged_with_positions_scoary['log_pval'].tolist()
-        if search_filter and ordering == "Hierarchical clustering":
+        if (search_filter or chromosome_filter) and ordering == "Hierarchical clustering":
             # p-values in the order of the (filtered, possibly re-clustered) heatmap columns
             pval_by_id = dict(zip(_pav_cluster_ids(df_scoary_results['Gene']), df_scoary_results['log_pval']))
             pvalues_list = [pval_by_id.get(i) for i in _pav_cluster_ids(pd.Series(cluster_names)).tolist()]
@@ -8460,6 +8742,9 @@ def heatmap_PAV(proj_title,session,ordering,metadata_table,reference,colorizing_
         fig.update_traces(showscale=False)
     if search_filter:
         fig.update_layout(title_text=f"Presence/Absence Variation (PAV) matrix of genes — filtered on the search ({len(cluster_names)} clusters)")
+    if chromosome_filter:
+        title = fig.layout.title.text or "Presence/Absence Variation (PAV) matrix of genes"
+        fig.update_layout(title_text=f"{title} — chromosome {chromosome} of the reference ({len(cluster_names):,} clusters)")
     return (fig, search_status) if return_status else fig
 
 
@@ -11138,7 +11423,7 @@ def compute_segments_stats(session, reference):
     Output('graph_freq_segments', 'figure'),
     Output('rarefaction_segments', 'figure'),
     Input('display_type_segments', 'value'),
-    Input("nb_of_segments", "children"),
+    Input("segments_version", "data"),
     State("current_session", "value"),
     State("reference", "value"),
     prevent_initial_call=True
@@ -11185,7 +11470,7 @@ def update_segments_stats(display_type, nb_segments, session, reference):
     Output("circos_segments_legend_core", "children"),
     Output("circos_segments_legend_specific", "children"),
     Output("ref_genome_segments", "children"),
-    Input("nb_of_segments", "children"),
+    Input("segments_version", "data"),
     State("current_session", "value"),
     State("reference", "value"),
     State("specific_to", "value"),
@@ -11265,8 +11550,48 @@ def sync_genes_circos_chromosome(circos_layout, session):
     options = [{"label": "All chromosomes", "value": "all"}] + [{"label": c, "value": c} for c in state.get("chromosomes", [])]
     mode = ""
     if state.get("density"):
-        mode = f"Density of genes per window of {int(state.get('window') or 0) / 1000:,.0f} kb (select a chromosome to see the genes)."
-    return options, state.get("chromosome", "all"), {"display": "flex", "alignItems": "center", "padding": "5px 0"}, mode
+        mode = f"Density of genes per window of {int(state.get('window') or 0) / 1000:,.0f} kb"
+        mode += (" (select a chromosome to see the genes)." if state.get("chromosome", "all") == "all"
+                 else " (chromosome too long to draw each gene).")
+    return options, state.get("chromosome", "all"), {'display': 'inline-block', 'margin-right': '10px', 'width': '200px'}, mode
+
+
+def _genes_chromosome_counts(session, chromosome):
+    """(clusters with a gene of the reference on <chromosome>, clusters of the reference, all clusters)."""
+    df_pos = _pav_read_csv_safe(tmp_dir + "/" + str(session) + ".merged_with_positions2.csv")
+    df_all = _pav_read_csv_safe(tmp_dir + "/" + str(session) + ".df2.csv", usecols=["ClutserID"])
+    n_all = 0 if df_all is None else len(df_all)
+    if df_pos is None or df_pos.empty or "name" not in df_pos.columns or "block_id" not in df_pos.columns:
+        return 0, 0, n_all
+    ids = _pav_cluster_ids(df_pos["name"])
+    on_chrom = ids[df_pos["block_id"].astype(str) == str(chromosome)].dropna().nunique()
+    return int(on_chrom), int(ids.dropna().nunique()), n_all
+
+
+@app.callback(
+    Output('genes_chromosome_warning', 'children'),
+    Input('genes_circos_chromosome', 'value'),
+    State('current_session', 'value'),
+    prevent_initial_call=True
+)
+def genes_chromosome_warning(chromosome, session):
+    """Warning shown when the PAV matrix / circos of genes are restricted to a chromosome of the reference:
+    clusters absent from the reference genome are then hidden."""
+    if not chromosome or chromosome == "all" or not session:
+        return None
+    try:
+        on_chrom, in_ref, n_all = _genes_chromosome_counts(session, chromosome)
+    except Exception as e:
+        logger.warning("Could not count the gene clusters of chromosome %s: %s", chromosome, e)
+        on_chrom, in_ref, n_all = 0, 0, 0
+    absent = max(n_all - in_ref, 0)
+    return dbc.Alert([
+        html.B(f"Chromosome {chromosome} of the reference genome: "),
+        f"only the {on_chrom:,} gene clusters (out of {n_all:,}) having a gene of the reference genome on this "
+        f"chromosome are shown in the PAV matrix and the circos. ",
+        html.B(f"{absent:,} clusters absent from the reference genome are hidden"),
+        " (they have no position on the reference). Select \"All chromosomes\" to see them.",
+    ], color="warning", style={"padding": "6px 12px", "marginBottom": "6px", "fontSize": "13px"})
 
 
 @app.callback(
@@ -11285,13 +11610,24 @@ def change_genes_circos_chromosome(chromosome, session, current_tracks):
         raise PreventUpdate
     return _genes_circos_display(session, None, current_tracks or [], chromosome)
 
+@app.callback(
+    Output('segments_version', 'data', allow_duplicate=True),
+    Input('nb_of_segments', 'children'),
+    prevent_initial_call=True
+)
+def segments_computed_by_display(nb_segments):
+    return time_module.time()
+
+
 # Chromosome of the reference used for the segments: the dropdown is filled after each computation
 # of the segments (only shown if the reference has several chromosomes)
 @app.callback(
     Output('segments_chromosome', 'options'),
     Output('segments_chromosome', 'value'),
     Output('segments_chromosome_container', 'style'),
-    Input('nb_of_segments', 'children'),
+    Output('circos_segments_title', 'children'),
+    Output('segments_min_length', 'value'),
+    Input('segments_version', 'data'),
     State('current_session', 'value'),
     State('reference', 'value'),
     prevent_initial_call=True
@@ -11299,16 +11635,25 @@ def change_genes_circos_chromosome(chromosome, session, current_tracks):
 def sync_segments_chromosome_dropdown(nb_segments, session, reference):
     choice = _load_segments_chromosome_choice(session, reference) if session and reference else None
     hidden = {'display': 'none'}
-    if not choice or not choice.get("show"):
-        return [], None, hidden
-    return choice["options"], choice["value"], {"display": "flex", "alignItems": "center", "padding": "0 15px 10px 15px"}
+    title = "Pangenome Segment Projection onto the Reference Genome"
+    if not choice:
+        return [], None, hidden, title, no_update
+    chrom = choice.get("value")
+    scope = _segments_scope_text(choice, chrom)
+    if scope:
+        title += f" ({scope})"
+    # slider = size used (automatic or chosen)
+    slider = SEGMENTS_MIN_LENGTH_STEPS.index(choice["min_length"]) if choice.get("min_length") in SEGMENTS_MIN_LENGTH_STEPS else no_update
+    if not choice.get("show"):
+        return [], None, hidden, title, slider
+    return choice["options"], chrom, {"display": "flex", "alignItems": "center"}, title, slider
+
 
 
 # Another chromosome selected: segments recomputed on this chromosome only (PAV matrix, upset plot;
 # the tables, circos and statistics follow through nb_of_segments)
 @app.callback(
-    Output('nb_of_segments', 'children', allow_duplicate=True),
-    Output('nb_of_edges', 'children', allow_duplicate=True),
+    Output('segments_version', 'data', allow_duplicate=True),
     Output('graph_gfa2', 'figure', allow_duplicate=True),
     Output('pav-node-names-store', 'data', allow_duplicate=True),
     Output('graph_upset_segments', 'figure', allow_duplicate=True),
@@ -11317,24 +11662,32 @@ def sync_segments_chromosome_dropdown(nb_segments, session, reference):
     State('reference', 'value'),
     State('projets', 'value'),
     State('specific_to', 'value'),
+    Input('segments_min_length', 'value'),
     running=[(Output('segments_chromosome', 'disabled'), True, False)],
     background=True,
     prevent_initial_call=True
 )
-def change_segments_chromosome(chromosome, session, reference, proj_title, specific_to):
-    if not chromosome or not session or not reference or not proj_title or not validate_session_id(session):
+def change_segments_chromosome(chromosome, session, reference, proj_title, specific_to, min_length=None):
+    if not session or not reference or not proj_title or not validate_session_id(session):
         raise PreventUpdate
     choice = _load_segments_chromosome_choice(session, reference)
-    if not choice or choice.get("value") == chromosome:
-        raise PreventUpdate   # already computed on this chromosome
+    if not choice:
+        raise PreventUpdate
+    chromosome = chromosome or choice.get("value")
+    min_length = _segments_min_length_from_controls(min_length)
+    if choice.get("value") == chromosome and (
+            choice.get("min_length_request") == min_length
+            or (min_length != "auto" and choice.get("min_length") == int(min_length))):
+        raise PreventUpdate   # already computed on this chromosome with this minimal size
+        # (the slider is also moved by sync_segments_chromosome_dropdown to show the size used)
     row = query_db("SELECT path FROM projects WHERE title = ?", (proj_title,), one=True)
     directory = row[0] if row else conf["session_dir"] + "/" + str(proj_title)
     list_sp2 = choice.get("genomes") or []
     if not list_sp2:
         raise PreventUpdate
     _, node_names, graph_gfa2, upset_plot_segments, nb_segments, nb_links = _build_segments_outputs(
-        directory, session, reference, list_sp2, specific_to, chromosome)
-    return nb_segments, nb_links, graph_gfa2, node_names, upset_plot_segments
+        directory, session, reference, list_sp2, specific_to, chromosome, min_length)
+    return time_module.time(), graph_gfa2, node_names, upset_plot_segments
 
 
 def compute_segments_view(session, reference, specific_to):
@@ -11774,6 +12127,16 @@ def build_snps_tables(session):
         df_alt.index = df_alt.index.astype(str)
         return df_list, df_alt
 
+    snp_cache_key = _vcf_cache_key(vcf_file, "snps_tables_v1")
+    if snp_cache_key and _shared_cache_restore(snp_cache_key, tmp_dir + "/" + str(session)):
+        try:
+            df_list = pd.read_csv(list_file, sep="\t", dtype={"SNP": str, "Chrom": str})
+            df_alt = pd.read_csv(alt_file, sep="\t", index_col=0)
+            df_alt.index = df_alt.index.astype(str)
+            return df_list, df_alt
+        except Exception as e:
+            logger.warning("SNP tables of the shared cache not readable (%s): recomputed", e)
+
     df_list = df_alt = None
     try:
         df_list, df_alt = _parse_snps_vcf_fast(vcf_file)
@@ -11837,8 +12200,12 @@ def build_snps_tables(session):
     keep = ~df_alt.index.duplicated()
     df_alt = df_alt[keep]
     df_list = df_list[keep].reset_index(drop=True)
+    _unlink_quiet(list_file)   # may be hard links to the shared cache: never rewritten in place
+    _unlink_quiet(alt_file)
     df_list.to_csv(list_file, sep="\t", index=False)
     df_alt.to_csv(alt_file, sep="\t")
+    if snp_cache_key:
+        _shared_cache_store(snp_cache_key, tmp_dir + "/" + str(session), [".snps_list.tsv", ".snps_alt.tsv"])
     return df_list, df_alt
 
 
@@ -11926,7 +12293,20 @@ def variant_counts_text(df):
 
 def vcf_variant_counts(vcf_file):
     """(number of SNPs, number of indels/complex variants) of a VCF, duplicated positions counted once
-    (same rules as the tables of the SNP tab)."""
+    (same rules as the tables of the SNP tab). Cached between sessions (reading the VCF of a large
+    pangenome takes several seconds)."""
+    cache_key = _vcf_cache_key(vcf_file, "variant_counts_v1")
+    if cache_key:
+        cached = _shared_cache_get_json(cache_key)
+        if isinstance(cached, list) and len(cached) == 2:
+            return int(cached[0]), int(cached[1])
+    counts = _vcf_variant_counts_uncached(vcf_file)
+    if cache_key:
+        _shared_cache_put_json(cache_key, list(counts))
+    return counts
+
+
+def _vcf_variant_counts_uncached(vcf_file):
     seen = set()
     n_snp = n_indel = 0
     with open(vcf_file) as fh:

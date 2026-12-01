@@ -10,6 +10,18 @@ my $reference = $ARGV[1];
 my $output_basename = $ARGV[2];
 my $list_individuals = $ARGV[3]; # comma-separated list of individuals to include, if empty include all
 my $chromosome = $ARGV[4];       # optional: chromosome of the reference to analyse (empty or "all" = all chromosomes)
+my $min_length_arg = $ARGV[5];   # optional: minimal size of the segments kept (bp): a number, or "auto:N" = the
+                                 # smallest threshold among @auto_thresholds keeping at most N segments (default: 100)
+my @auto_thresholds = (10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000);
+my $min_length = 100;
+my $min_length_mode = "fixed";
+my $auto_max_segments = 0;
+if (defined $min_length_arg && $min_length_arg =~ /^auto:(\d+)$/) {
+    $min_length_mode = "auto";
+    $auto_max_segments = $1;
+} elsif (defined $min_length_arg && $min_length_arg =~ /^\d+$/) {
+    $min_length = $min_length_arg;
+}
 
 # chromosome names compared without "chr"/"Chr"/"chromosome" prefix, leading zeros and ":start-end" suffix
 # (so that "1", "chr1", "Chr01" designate the same chromosome in all genomes)
@@ -34,6 +46,7 @@ if (defined $list_individuals && $list_individuals ne "") {
 
 my %paths;
 my @reference_paths;   # [chromosome, nodes] of the reference, in the order of the GFA
+my @all_reference_paths;   # same for all the chromosomes (automatic threshold, defined for the whole pangenome)
 my $links = 0;
 open(GFA, $gfa_file) or die "Cannot open pangenome.gfa: $!";
 while(<GFA>) {
@@ -63,6 +76,9 @@ while(<GFA>) {
             # Only consider paths for individuals in the include list (if provided
             next;
         }
+        if ($genome eq $reference && $min_length_mode eq "auto") {
+            push(@all_reference_paths, [$chrom, $path_nodes]);
+        }
         if ($selected_key ne "" && chrom_key($chrom) ne $selected_key) {
             # only the selected chromosome
             next;
@@ -80,9 +96,38 @@ while(<GFA>) {
 }   
 close(GFA);
 
-open(STATS,">$output_basename.stats.txt");
-print STATS scalar keys(%node_lengths).",$links\n";
-close(STATS);
+my $nb_nodes_graph = scalar keys(%node_lengths);
+
+# automatic threshold, the same for the whole pangenome (whatever the chromosome analysed): smallest size
+# keeping at most $auto_max_segments segments of the reference on each chromosome (i.e. on the largest one)
+if ($min_length_mode eq "auto") {
+    my %nb_above;   # chromosome -> number of segments longer than each threshold
+    foreach my $reference_path (@all_reference_paths) {
+        my $key = chrom_key($reference_path->[0]);
+        $nb_above{$key} = [(0) x scalar(@auto_thresholds)] unless exists $nb_above{$key};
+        my $counts = $nb_above{$key};
+        foreach my $node (split(/,/, $reference_path->[1])) {
+            $node =~ s/[+-]$//;
+            next unless exists $node_lengths{$node};
+            my $length = $node_lengths{$node};
+            for (my $i = 0; $i < @auto_thresholds; $i++) {
+                last if $length <= $auto_thresholds[$i];
+                $counts->[$i]++;
+            }
+        }
+    }
+    @all_reference_paths = ();
+    $min_length = $auto_thresholds[-1];
+    for (my $i = 0; $i < @auto_thresholds; $i++) {
+        my $threshold = $auto_thresholds[$i];
+        my $n = 0;
+        foreach my $counts (values %nb_above) { $n = $counts->[$i] if $counts->[$i] > $n; }
+        if ($n <= $auto_max_segments) {
+            $min_length = $threshold;
+            last;
+        }
+    }
+}
 
 
 
@@ -114,7 +159,7 @@ foreach my $reference_path (@reference_paths) {
         if (exists $node_lengths{$node}) {
             my $length=$node_lengths{$node};
 
-            if ($length > 100) {
+            if ($length > $min_length) {
             #if ($length > 1) {
                 $count++;
                 my $node_name = $count."_".$node;
@@ -136,6 +181,14 @@ foreach my $reference_path (@reference_paths) {
     $offset += $position;
 }
 close(NODE_POS);
+
+# stats: segments and links of the whole graph, segments kept (selected chromosome, size > threshold),
+# threshold (bp), threshold mode (auto / fixed), total length of the kept segments
+my $kept_length = 0;
+foreach my $node (@valid_nodes) { $kept_length += $node_lengths{$node}; }
+open(STATS,">$output_basename.stats.txt");
+print STATS "$nb_nodes_graph,$links,".scalar(@valid_nodes).",$min_length,$min_length_mode,$kept_length\n";
+close(STATS);
 my @list_colors= ("#e6194b", "#3cb44b", "#ffe119", "#4363d8", "#f58231", "#911eb4", "#46f0f0", "#f032e6", "#bcf60c", "#fabebe", "#008080", "#e6beff", "#9a6324", "#fffac8", "#800000", "#aaffc3", "#808000", "#ffd8b1", "#000075", "#808080", "#ffffff", "#000000");
 
 #print scalar @valid_nodes;
