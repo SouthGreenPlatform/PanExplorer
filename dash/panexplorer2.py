@@ -1682,26 +1682,21 @@ def load_project_preview(proj_title):
                                         html.Hr(),
 
                                         html.Div([
-                                            dbc.Checklist(
-                                                id="fasta_seq_types",
-                                                options=[
-                                                    {"label": "Protein", "value": "protein"},
-                                                    {"label": "Nucleotide", "value": "nucleotide"},
-                                                ],
-                                                value=["protein"],
-                                                inline=True,
-                                                switch=True,
-                                                className="me-2",
-                                            ),
                                             dbc.Button(
                                                 "Display alignment",
-                                                id="display_alignment",
+                                                id="open_alignment_options",
+                                                color="primary",
+                                                className="me-2"
+                                            ),
+                                            dbc.Button(
+                                                "Display gene neighborhood (clinker)",
+                                                id="open_clinker_options",
                                                 color="primary",
                                                 className="me-2"
                                             ),
                                             dbc.Button(
                                                 "Display FASTA sequences",
-                                                id="display_fasta",
+                                                id="open_fasta_options",
                                                 color="primary",
                                                 className="me-2"
                                             ),
@@ -1712,15 +1707,59 @@ def load_project_preview(proj_title):
                                                 className="me-2"
                                             ),
                                         ], style={"display": "flex", "alignItems": "center", "flexWrap": "wrap", "gap": "6px"}),
-                                        html.Small("Sequence type: used for the FASTA display (protein and/or nucleotide); "
-                                                   "the alignment is protein unless only 'Nucleotide' is selected.",
-                                                   style={"color": "grey"}),
                                         dcc.Store(id="cluster-fasta-store"),
                                         dcc.Download(id="download-cluster-fasta"),
                                         dcc.Loading(children=html.Div(id='default-alignment-viewer-output')) ,
                                         dcc.Loading(children=html.Div(id='fasta-viewer-output')) ,
                                     ])
-                                ], id="detail-modal", is_open=False, size="xl"),                        
+                                ], id="detail-modal", is_open=False, size="xl", className="cluster-detail-dialog"),
+
+                            # options of the analyses of a cluster (opened by the buttons of the detail window)
+                            dbc.Modal([
+                                    dbc.ModalHeader(dbc.ModalTitle(id="analysis-options-title")),
+                                    dbc.ModalBody([
+                                        html.Div([
+                                            dbc.Label("Sequence type"),
+                                            dbc.RadioItems(
+                                                id="alignment_seq_type",
+                                                options=[
+                                                    {"label": "Protein", "value": "protein"},
+                                                    {"label": "DNA (nucleotide)", "value": "nucleotide"},
+                                                ],
+                                                value="protein",
+                                                inline=True,
+                                            ),
+                                            html.Div(dbc.Button("Display alignment", id="display_alignment", color="primary"),
+                                                     style={"textAlign": "right", "marginTop": "12px"}),
+                                        ], id="options_alignment", style={"display": "none"}),
+                                        html.Div([
+                                            dbc.Label("Sequence type(s)"),
+                                            dbc.Checklist(
+                                                id="fasta_seq_types",
+                                                options=[
+                                                    {"label": "Protein", "value": "protein"},
+                                                    {"label": "DNA (nucleotide)", "value": "nucleotide"},
+                                                ],
+                                                value=["protein"],
+                                                inline=True,
+                                                switch=True,
+                                            ),
+                                            html.Div(dbc.Button("Display FASTA sequences", id="display_fasta", color="primary"),
+                                                     style={"textAlign": "right", "marginTop": "12px"}),
+                                        ], id="options_fasta", style={"display": "none"}),
+                                        html.Div([
+                                            dbc.Label("Number of neighbor genes on each side of the cluster"),
+                                            dcc.Input(id="clinker_flank", type="number", min=1, max=30, step=1,
+                                                      value=5, style={"width": "80px", "display": "block"}),
+                                            html.Small("Genes around the cluster on the reference genome, compared with "
+                                                       "the corresponding regions of the selected genomes.",
+                                                       style={"color": "grey"}),
+                                            html.Div(dbc.Button("Display gene neighborhood", id="display_local_synteny",
+                                                                color="primary"),
+                                                     style={"textAlign": "right", "marginTop": "12px"}),
+                                        ], id="options_clinker", style={"display": "none"}),
+                                    ]),
+                                ], id="analysis-options-modal", is_open=False, centered=True),                        
                             
                             dbc.Row(
                                 [
@@ -3748,43 +3787,346 @@ def update_geo_pie_clusters(rowData, tab_value, session):
 
 
 ############################################################
-# Callback for clinker viewer
+# Gene neighborhood of a cluster (clinker viewer)
 ############################################################
+CLINKER_TEMPLATE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "template_clinker.html")
+CLINKER_DEFAULT_FLANK = 5          # neighbor genes drawn on each side of the gene of the reference
+CLINKER_MAX_FLANK = 30
+CLINKER_MAX_GENOMES = 50           # genomes drawn at most
+CLINKER_MAX_LOCI_PER_GENOME = 3    # copies of the cluster drawn per genome (duplications)
+CLINKER_MAX_LINKS = 30000
+
+
+def _clinker_norm_id(gene_id):
+    return str(gene_id).strip().replace("|", "_").replace(":", "_")
+
+
+def _clinker_cluster_key(cluster):
+    """'CLUSTER0012' -> '12' (same rule as ClinkerPlotFromMatrix.pl)."""
+    c = str(cluster).strip()
+    if c.upper().startswith("CLUSTER"):
+        c = c[7:].lstrip("0") or "0"
+    return c
+
+
+def _clinker_read_matrix(matrix_file, strains):
+    """Read 1.Orthologs_Cluster.txt for the given strains (all if empty).
+    Returns (strains kept in the matrix order, {cluster: {strain: [genes]}}, {norm gene id: cluster})."""
+    clusters, gene2cluster = {}, {}
+    with open(matrix_file, encoding="utf-8", errors="replace") as fh:
+        header = fh.readline().rstrip("\r\n").split("\t")
+        wanted = set(strains or [])
+        cols = [(j, s) for j, s in enumerate(header) if j > 0 and (not wanted or s in wanted)]
+        for line in fh:
+            parts = line.rstrip("\r\n").split("\t")
+            if not parts or not parts[0]:
+                continue
+            cl = parts[0]
+            row = {}
+            for j, s in cols:
+                if j >= len(parts):
+                    continue
+                cell = parts[j].strip()
+                if not cell or cell == "-":
+                    continue
+                genes = [g.strip() for g in cell.split(",") if g.strip() and g.strip() != "-"]
+                if genes:
+                    row[s] = genes
+                    for g in genes:
+                        gene2cluster[(s, _clinker_norm_id(g))] = cl
+            if row:
+                clusters[cl] = row
+    return [s for _, s in cols], clusters, gene2cluster
+
+
+def _clinker_gene_file(genomes_dir, strain):
+    for suffix in (".ptt", ".gb.ptt", ".2.ptt", ".gff"):
+        f = os.path.join(genomes_dir, strain + suffix)
+        if os.path.exists(f) and os.path.getsize(f) > 0:
+            return f
+    return None
+
+
+def _clinker_read_genes(gene_file):
+    """Genes of a genome from its .ptt (or .gff, mRNA features).
+    Returns {locus: [gene dicts sorted by start]} and {norm id: (locus, index)}."""
+    by_locus = {}
+    if gene_file.endswith(".gff"):
+        with open(gene_file, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                p = line.rstrip("\r\n").split("\t")
+                if len(p) < 9 or p[2] != "mRNA":
+                    continue
+                m = re.search(r"(?:^|;)ID=([^;]+)", p[8])
+                if not m:
+                    continue
+                prod = re.search(r"(?:^|;)(?:product|Note)=([^;]+)", p[8])
+                by_locus.setdefault(p[0], []).append({
+                    "id": m.group(1), "ids": [m.group(1)], "gene": "", "start": int(p[3]), "end": int(p[4]),
+                    "strand": -1 if p[6] == "-" else 1, "product": prod.group(1) if prod else ""})
+    else:
+        header, record = None, 0
+        with open(gene_file, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                p = line.rstrip("\r\n").split("\t")
+                if p[0] == "Location":
+                    header = {h.strip(): i for i, h in enumerate(p)}
+                    for h, i in list(header.items()):
+                        if h.startswith("Synonym"):
+                            header["Synonym"] = i
+                    record += 1
+                    continue
+                m = re.match(r"^<?(\d+)\.\.>?(\d+)$", p[0].strip())
+                if not header or not m:
+                    continue
+                def col(name):
+                    i = header.get(name)
+                    v = p[i].strip() if i is not None and i < len(p) else ""
+                    return "" if v == "-" else v
+                ids = [v for v in (col("PID"), col("Synonym"), col("Gene")) if v]
+                if not ids:
+                    continue
+                if "|" in ids[0]:
+                    ids.append(ids[0].split("|")[-1])
+                locus = col("block_id") or ("record %d" % record)
+                by_locus.setdefault(locus, []).append({
+                    "id": col("Synonym") or ids[0], "ids": ids, "gene": col("Gene"),
+                    "start": int(m.group(1)), "end": int(m.group(2)),
+                    "strand": -1 if col("Strand") == "-" else 1, "product": col("Product")})
+    index = {}
+    for locus, genes in by_locus.items():
+        genes.sort(key=lambda g: (g["start"], g["end"]))
+        for i, g in enumerate(genes):
+            for gid in g["ids"]:
+                index.setdefault(_clinker_norm_id(gid), (locus, i))
+    return by_locus, index
+
+
+def _clinker_neighborhood(directory, cluster, strains=None, reference=None, flank=CLINKER_DEFAULT_FLANK):
+    """Neighborhood of a gene cluster on a reference genome and the corresponding regions in the other
+    genomes, as clinker data ({clusters, links, groups}).
+    Returns (data or None, info dict: reference, nb_neighbor_clusters, not_drawn, missing, message)."""
+    info = {"reference": None, "not_drawn": [], "missing": [], "message": "", "nb_neighbor_clusters": 0}
+    flank = max(1, min(int(flank or CLINKER_DEFAULT_FLANK), CLINKER_MAX_FLANK))
+    matrix_file = os.path.join(directory, "1.Orthologs_Cluster.txt")
+    genomes_dir = os.path.join(directory, "genomes", "genomes")
+    if not os.path.exists(matrix_file):
+        info["message"] = "Gene cluster matrix (1.Orthologs_Cluster.txt) not found."
+        return None, info
+    order, clusters, gene2cluster = _clinker_read_matrix(matrix_file, strains)
+    cl = str(cluster)
+    if cl not in clusters:
+        alt = _clinker_cluster_key(cl)
+        cl = alt if alt in clusters else None
+    if cl is None:
+        info["message"] = f"Cluster {cluster} not found in the selected genomes."
+        return None, info
+
+    # genes positions of every genome (genomes without gene positions are reported)
+    genomes = {}
+    for s in order:
+        f = _clinker_gene_file(genomes_dir, s)
+        if not f:
+            info["not_drawn"].append(s)
+            continue
+        by_locus, index = _clinker_read_genes(f)
+        if index:
+            genomes[s] = (by_locus, index)
+        else:
+            info["not_drawn"].append(s)
+
+    def located(s, genes):
+        idx = genomes[s][1]
+        return [idx[_clinker_norm_id(g)] for g in genes if _clinker_norm_id(g) in idx]
+
+    def cluster_of(s, gene):
+        for gid in gene["ids"]:
+            c = gene2cluster.get((s, _clinker_norm_id(gid)))
+            if c:
+                return c
+        return None
+
+    # reference: the chosen one if it carries the cluster, otherwise the first genome with a single copy
+    carriers = [s for s in order if s in genomes and located(s, clusters[cl].get(s, []))]
+    if not carriers:
+        info["message"] = f"No gene position found for cluster {cl} in the selected genomes."
+        return None, info
+    single = [s for s in carriers if len(clusters[cl][s]) == 1]
+    ref = reference if reference in carriers else (single[0] if single else carriers[0])
+    info["reference"] = ref
+    ref_loc, ref_idx = located(ref, clusters[cl][ref])[0]
+    ref_genes = genomes[ref][0][ref_loc]
+    window = ref_genes[max(0, ref_idx - flank): ref_idx + flank + 1]
+    neighbor_clusters = []
+    ref_strand = {}
+    for g in window:
+        c = cluster_of(ref, g)
+        if c and c not in ref_strand:
+            neighbor_clusters.append(c)
+            ref_strand[c] = g["strand"]
+    ref_strand[cl] = ref_genes[ref_idx]["strand"]
+    nset = set(neighbor_clusters) | {cl}
+    info["nb_neighbor_clusters"] = len(nset)
+
+    # regions of each genome
+    drawn = [ref] + [s for s in order if s != ref and s in genomes]
+    if len(drawn) > CLINKER_MAX_GENOMES:
+        info["message"] = f"Only the first {CLINKER_MAX_GENOMES} genomes are drawn."
+        drawn = drawn[:CLINKER_MAX_GENOMES]
+    regions = {}
+    for s in drawn:
+        by_locus, index = genomes[s]
+        anchors = located(s, clusters[cl].get(s, []))
+        focal = bool(anchors)
+        if s == ref:
+            anchors = [(ref_loc, ref_idx)] + [a for a in anchors if a != (ref_loc, ref_idx)]
+        if not anchors:   # cluster absent: region sharing the most neighbor clusters
+            anchors = []
+            for c in nset:
+                anchors += located(s, clusters.get(c, {}).get(s, []))
+        cands = []
+        for k, (locus, i) in enumerate(anchors):
+            genes = by_locus[locus]
+            lo_w, hi_w = max(0, i - 2 * flank), min(len(genes) - 1, i + 2 * flank)
+            members = [j for j in range(lo_w, hi_w + 1) if cluster_of(s, genes[j]) in nset]
+            lo = max(lo_w, min(members + [i - flank]))
+            hi = min(hi_w, max(members + [i + flank]))
+            anchor_cluster = cluster_of(s, genes[i])
+            cands.append((0 if (s == ref and k == 0) else 1, -len(members), locus, i, lo, hi, anchor_cluster))
+        cands.sort()
+        chosen = []
+        for c in cands:
+            if any(c[2] == o[2] and not (c[5] < o[4] or c[4] > o[5]) for o in chosen):
+                continue
+            if not focal and len(chosen) == 1:
+                break
+            if not focal and -c[1] < 1:
+                break
+            chosen.append(c)
+            if len(chosen) >= CLINKER_MAX_LOCI_PER_GENOME:
+                break
+        if chosen:
+            regions[s] = chosen
+        else:
+            info["missing"].append(s)
+
+    # clinker data
+    data_clusters, uid_by_cluster, nb, nb_loci = [], {}, 0, 0
+    for s in drawn:
+        if s not in regions:
+            continue
+        loci = []
+        for (_, _, locus, i, lo, hi, anchor_cluster) in regions[s]:
+            genes = genomes[s][0][locus][lo: hi + 1]
+            start, end = min(g["start"] for g in genes), max(g["end"] for g in genes)
+            flip = genes[i - lo]["strand"] != ref_strand.get(anchor_cluster, genes[i - lo]["strand"])
+            jgenes = []
+            for g in genes:
+                nb += 1
+                uid = f"g{nb}"
+                c = cluster_of(s, g)
+                if flip:
+                    gs, ge, st = end - g["end"], end - g["start"], -g["strand"]
+                else:
+                    gs, ge, st = g["start"] - start, g["end"] - start, g["strand"]
+                label = g["gene"] if g["gene"] and g["gene"] != g["id"] else g["id"]
+                jgenes.append({"uid": uid, "label": label, "start": gs, "end": ge, "strand": st,
+                               "names": {"locus_tag": g["id"], "gene": g["gene"] or g["id"],
+                                         "cluster": c or "", "product": g["product"] or ""}})
+                if c:
+                    uid_by_cluster.setdefault(c, []).append((s, uid, g["product"]))
+            name = f"{locus}:{start:,}-{end:,}" + (" (reverse)" if flip else "")
+            nb_loci += 1   # simple uids: clinker uses them in CSS selectors
+            loci.append({"uid": f"locus{nb_loci}", "name": name, "start": 0, "end": end - start,
+                         "genes": jgenes})
+        data_clusters.append({"uid": f"genome{len(data_clusters) + 1}", "name": s + (" (reference)" if s == ref else ""), "loci": loci})
+
+    groups, links = [], []
+    for c, members in uid_by_cluster.items():
+        if c != cl and (c not in nset or len(members) < 2):
+            continue
+        product = next((p for _, _, p in members if p), "")
+        label = f"Cluster {c}" + (f" ({product})" if product else "") + (" [selected]" if c == cl else "")
+        groups.append({"uid": f"cl_{c}", "label": label, "genes": [u for _, u, _ in members]})
+        for a in range(len(members)):
+            for b in range(a + 1, len(members)):
+                if members[a][0] != members[b][0] and len(links) < CLINKER_MAX_LINKS:
+                    links.append({"uid": f"l{len(links) + 1}",
+                                  "query": {"uid": members[a][1], "label": members[a][1]},
+                                  "target": {"uid": members[b][1], "label": members[b][1]},
+                                  "identity": 0.5, "similarity": 0.5})
+    return {"clusters": data_clusters, "links": links, "groups": groups}, info
+
+
+def _clinker_html(data):
+    """Clinker page (template_clinker.html with the data)."""
+    with open(CLINKER_TEMPLATE, encoding="utf-8", errors="replace") as fh:
+        template = fh.read()
+    payload = json.dumps(data).replace("</", "<\\/")
+    page = template.replace("JSONDATA", payload, 1)
+    # real coordinates are in the locus names: hide the relative ones added by clinker
+    page = page.replace("alignLabels: true,", "alignLabels: true,\n        hideLocusCoordinates: true,", 1)
+    page = page.replace('id="input-cluster-hide-coords" type="checkbox">',
+                        'id="input-cluster-hide-coords" type="checkbox" checked>', 1)
+    # the genome names are drawn left of x=0: shift the figure once drawn (pan/zoom still work)
+    fit = ("<script>setTimeout(function(){try{var s=document.querySelector('svg.clusterMap');"
+           "var g=s.querySelector('g.clusterMapG');var b=g.getBBox();var k=1.2;"
+           "var t=d3.zoomIdentity.translate(20-b.x*k,50-Math.min(0,b.y)*k).scale(k);"
+           "s.__zoom=t;g.setAttribute('transform',t.toString());}catch(e){console.log(e);}},400);</script>")
+    i = page.rfind("</body>")
+    return page[:i] + fit + page[i:] if i >= 0 else page + fit
+
+
 @app.callback(
     Output('default-alignment-viewer-output', 'children', allow_duplicate=True),
     Input('display_local_synteny', 'n_clicks'),
-    State('current_cluster', 'value'),
-    State('metadata_table','selectedRows'),
+    State("selected-cell", "data"),
+    State('metadata_table', 'selectedRows'),
     State('projets', 'value'),
-    State('current_session', 'value'),
+    State('reference', 'value'),
+    State('clinker_flank', 'value'),
     prevent_initial_call=True
 )
-def display_local_synteny(display_local_synteny,current_cluster,metadata_table,projets,session):
-
-    
-    list_of_strains = []
-    if metadata_table:
-        wjdata1 = json.loads(json.dumps(metadata_table, indent=2))
-        for strain in wjdata1:
-            strain_name = strain['Strain name']
-            list_of_strains.append(strain_name)
-
-    nb_presence,dictionaries,data = get_cluster_details(current_cluster,projets,list_of_strains)
-
-    list_strains = ",".join(list_of_strains)
-    
-    cmd_args = [
-        "perl", "ClinkerPlotFromMatrix.pl",
-        f"{directory}/1.Orthologs_Cluster.txt",
-        str(current_cluster),
-        f"{directory}/genomes/genomes/",
-        list_strains,
-        f"{tmp_dir}/{session}_clinker.html"
-    ]
-    subprocess.run(cmd_args, check=True)
-
-    fig = html.Iframe(srcDoc=open(f"{tmp_dir}/{session}_clinker.html", 'r').read(), style={'width': '1800px', 'height': '600px', 'border': 'none'})
-    return fig
+def display_local_synteny(n_clicks, cell, metadata_table, projets, reference=None, flank=None):
+    """Gene neighborhood of the selected cluster on the reference, compared with the other genomes (clinker)."""
+    if not n_clicks or not cell or not cell.get("value"):
+        raise PreventUpdate
+    t0 = time_module.time()
+    cluster = cell.get("value")
+    strains = [r.get('Strain name') for r in (metadata_table or []) if r.get('Strain name')]
+    directory = _ani_project_directory(projets)
+    if not directory:
+        raise PreventUpdate
+    try:
+        data, info = _clinker_neighborhood(directory, cluster, strains, reference, flank or CLINKER_DEFAULT_FLANK)
+    except Exception as e:
+        logger.warning("Clinker neighborhood of cluster %s failed: %s", cluster, e, exc_info=True)
+        return dbc.Alert(f"Gene neighborhood could not be computed: {e}", color="danger")
+    if data is None:
+        return dbc.Alert(info["message"], color="warning")
+    nb_loci = sum(len(c["loci"]) for c in data["clusters"])
+    logger.warning("Clinker neighborhood of cluster %s: %d genomes, %d regions, %d neighbor clusters (%.1f s)",
+                   cluster, len(data["clusters"]), nb_loci, info["nb_neighbor_clusters"], time_module.time() - t0)
+    notes = []
+    if reference and info["reference"] != reference:
+        notes.append(f"The reference ({reference}) does not carry this cluster: "
+                     f"{info['reference']} is used instead.")
+    if info["missing"]:
+        notes.append("No gene of this neighborhood in: " + ", ".join(info["missing"]) + ".")
+    if info["not_drawn"]:
+        notes.append("Not drawn (no gene positions): " + ", ".join(info["not_drawn"]) + ".")
+    if info["message"]:
+        notes.append(info["message"])
+    height = min(1600, max(450, 230 + 75 * nb_loci))
+    return html.Div([
+        html.Small(f"Neighborhood of cluster {cluster} on {info['reference']} "
+                   f"({info['nb_neighbor_clusters']} clusters around it). Genes of the same cluster share a colour "
+                   "and are linked; grey genes have no counterpart in this neighborhood. "
+                   "Several regions in a genome = several copies of the cluster.", style={"color": "grey"}),
+        html.Div([html.Small(n, style={"color": "#b35900", "display": "block"}) for n in notes]),
+        html.Iframe(srcDoc=_clinker_html(data),
+                    style={'width': '100%', 'height': f'{height}px', 'border': 'none'}),
+    ])
 
 
 
@@ -4335,7 +4677,7 @@ def update_detail_segment(event_pav,projets,metadata_table,reference,session,cel
     State('metadata_table','selectedRows'),
     State('projets', 'value'),
     State('current_session', 'value'),
-    State('fasta_seq_types', 'value'),
+    State('alignment_seq_type', 'value'),
     prevent_initial_call=True
 )
 def show_alignment(n_clicks, cell,metadata_table,projets,session,seq_types=None):
@@ -4352,7 +4694,10 @@ def show_alignment(n_clicks, cell,metadata_table,projets,session,seq_types=None)
     current_cluster = cell.get('value')
 
     # protein alignment, unless only "Nucleotide" is selected
-    seq_type = "nucleotide" if seq_types and "protein" not in seq_types and "nucleotide" in seq_types else "protein"
+    if isinstance(seq_types, str):
+        seq_type = "nucleotide" if seq_types == "nucleotide" else "protein"
+    else:
+        seq_type = "nucleotide" if seq_types and "protein" not in seq_types and "nucleotide" in seq_types else "protein"
 
     # create fasta file from the genes of the cluster (paralogs included)
     data, nb_seq, missing = build_cluster_fasta(current_cluster, projets, list_of_strains, seq_type)
@@ -4465,42 +4810,34 @@ def download_cluster_fasta(n_clicks, store, cell):
     return dict(content=text, filename=f"cluster_{cluster}.{suffix}")
 
 
-# @app.callback(
-#     Output("default-alignment-viewer-output","children"),
-#     Input("display_synteny", "n_clicks"),
-#     State("selected-cell", "data"),
-#     State('metadata_table','selectedRows'),
-#     State('projets', 'value'),
-#     State('current_session', 'value'),
-
-#     prevent_initial_call=True
-# )
-# def show_local_synteny(n_clicks, cell,metadata_table,projets,session):
-
-#     list_of_strains = []
-#     if metadata_table:
-#         wjdata1 = json.loads(json.dumps(metadata_table, indent=2))
-#         for strain in wjdata1:
-#             strain_name = strain['Strain name']
-#             list_of_strains.append(strain_name)
-
-#     current_cluster = cell.get('value')
-#     nb_presence,dictionaries,data = get_cluster_details(current_cluster,projets,list_of_strains)
-
-#     list_strains = ",".join(list_of_strains)
-    
-#     cmd_args = [
-#         "perl", "ClinkerPlotFromMatrix.pl",
-#         f"{directory}/1.Orthologs_Cluster.txt",
-#         str(current_cluster),
-#         f"{directory}/genomes/genomes/",
-#         list_strains,
-#         f"{tmp_dir}/{session}_clinker.html"
-#     ]
-#     subprocess.run(cmd_args, check=True)
-
-#     fig = html.Iframe(srcDoc=open(f"{tmp_dir}/{session}_clinker.html", 'r').read(), style={'width': '1800px', 'height': '600px', 'border': 'none'})
-#     return fig
+# Options popup of the analyses of a cluster: opened by the buttons of the detail window,
+# closed when the analysis is launched.
+app.clientside_callback(
+    """
+    function(a, c, f, runA, runC, runF) {
+        const dc = window.dash_clientside;
+        const id = (((dc.callback_context.triggered || [])[0] || {}).prop_id || "").split(".")[0];
+        const hide = {display: "none"}, show = {display: "block"};
+        if (id === "open_alignment_options") { return [true, "Alignment options", show, hide, hide]; }
+        if (id === "open_fasta_options") { return [true, "FASTA sequences options", hide, show, hide]; }
+        if (id === "open_clinker_options") { return [true, "Gene neighborhood options", hide, hide, show]; }
+        if (id) { return [false, dc.no_update, dc.no_update, dc.no_update, dc.no_update]; }
+        throw dc.PreventUpdate;
+    }
+    """,
+    Output("analysis-options-modal", "is_open"),
+    Output("analysis-options-title", "children"),
+    Output("options_alignment", "style"),
+    Output("options_fasta", "style"),
+    Output("options_clinker", "style"),
+    Input("open_alignment_options", "n_clicks"),
+    Input("open_clinker_options", "n_clicks"),
+    Input("open_fasta_options", "n_clicks"),
+    Input("display_alignment", "n_clicks"),
+    Input("display_local_synteny", "n_clicks"),
+    Input("display_fasta", "n_clicks"),
+    prevent_initial_call=True
+)
 
 
 # Popup of a gene cluster: opened in the browser (clientside) so that it is displayed immediately,
