@@ -44,6 +44,7 @@ import json
 
 
 from dash.exceptions import PreventUpdate
+import dash
 
 
 # optional libs: python-magic (python-magic-bin on Windows) and pyclamd for ClamAV
@@ -139,10 +140,6 @@ layout = html.Div(
             html.H5("Email address:"),
             dcc.Input(id="email-address", type="email", placeholder="Enter email address", style={"width": "50%"}),
             html.Label("Must be a valid email address."),
-
-            html.H5("Minimum percentage identity:"),
-            dcc.Input(id="min-percentage-identity", type="number", placeholder="Enter minimum percentage identity", value=80,style={"width": "50%"}),
-            html.Label("Percentage identity for protein Blast. Must be between 1 and 100."),
 
             html.H5("What is your inputs:"),
             dcc.Dropdown(id="input-type", options=[{"label": "Prokaryotic public genomes: Enter a list of assembly accessions (GCA or GCF)", "value": "public"}, 
@@ -855,7 +852,7 @@ def annotate_project_genomes(project_dir, fasta_files=None, known_stats=None):
 PANGENOME_SOFTWARES = {"panacota": "PanACoTA", "orthofinder": "OrthoFinder", "pggb": "PGGB"}
 
 
-def write_pangenome_software(session, software, min_percentage_identity, input_type):
+def write_pangenome_software(session, software, min_percentage_identity, input_type, genome_relatedness=None):
     """Write <session_dir>/<session>/pangenome_software.json, read by panexplorer2.py
     to display the pan-genome software of the project."""
     if not validate_session_id(session) or software not in PANGENOME_SOFTWARES:
@@ -871,6 +868,8 @@ def write_pangenome_software(session, software, min_percentage_identity, input_t
             "software_name": PANGENOME_SOFTWARES[software],
             "min_percentage_identity": min_percentage_identity,
             "input_type": input_type,
+            "genome_relatedness": genome_relatedness,
+            "recommended_software": recommended_software(input_type, genome_relatedness),
             "submission_date": time.strftime("%Y-%m-%d %H:%M:%S"),
         }
         with open(info_file, "w", encoding="utf-8") as f:
@@ -880,7 +879,146 @@ def write_pangenome_software(session, software, min_percentage_identity, input_t
         logger.warning("Could not write %s: %s", info_file, e)
 
 
-def run_external_command(email_address, valid_list, min_percentage_identity, session, software,input_type):
+##############################################################################################
+# Recommendation of the pan-genome software according to the relatedness of the genomes
+#   - closely related genomes (same species, ANI >= 95 %)  -> PGGB (whole-genome graph)
+#   - more divergent genomes (ANI < 95 %)                  -> PanACoTA (prokaryotes) / OrthoFinder (eukaryotes)
+# This is only a recommendation: the user keeps the choice of the software.
+##############################################################################################
+
+GENOME_RELATEDNESS_LABELS = {
+    "close": "Closely related genomes: same species / intraspecific (ANI ≥ 95%)",
+    "distant": "Divergent genomes: different species or genera (ANI < 95%)",
+    "unknown": "I don't know",
+}
+
+GENOME_RELATEDNESS_OPTIONS = [{"label": label, "value": value} for value, label in GENOME_RELATEDNESS_LABELS.items()]
+
+ANI_SPECIES_THRESHOLD = 95
+
+# short explanation of each software, displayed under the software dropdown
+SOFTWARE_NOTES = {
+    "pggb": (
+        "PGGB builds a pangenome variation graph from all-versus-all whole-genome alignments. It does not depend "
+        "on the annotation: it captures SNPs, indels, structural variants and non-coding regions, and gives the "
+        "graph (GFA), a VCF and the presence/absence of graph segments (gene clusters are obtained by projecting "
+        "the annotations onto the graph). Alignments are reliable between closely related genomes "
+        f"(ANI ≥ {ANI_SPECIES_THRESHOLD}%); with more divergent genomes many regions do not align and the graph "
+        "becomes fragmented. Computation time and memory grow quickly with the number and size of genomes."
+    ),
+    "panacota": (
+        "PanACoTA clusters the predicted proteins (MMseqs2) using the minimum percentage identity given below, "
+        "and builds the core and accessory gene families. It is fast, scales to hundreds of genomes and remains "
+        "robust between different species of a genus, but it only works at the gene level (no intergenic or "
+        "structural variants)."
+    ),
+    "orthofinder": (
+        "OrthoFinder infers orthogroups from all-versus-all protein similarities and gene trees. It handles "
+        "divergent species and gene duplications (paralogs, frequent in eukaryotes), at the gene level only. "
+        "It is slower than a simple protein clustering."
+    ),
+}
+
+
+def default_software(input_type):
+    """Default protein-based software of an input type."""
+    return "orthofinder" if input_type == "eukaryotic" else "panacota"
+
+
+def recommended_software(input_type, relatedness):
+    """Recommended pan-genome software for an input type and a genome relatedness (None if no recommendation)."""
+    if relatedness == "close":
+        return "pggb"
+    if relatedness in ("distant", "unknown"):
+        return default_software(input_type)
+    return None
+
+
+def software_recommendation_note(input_type, relatedness, software):
+    """(children, color) of the recommendation alert displayed under the software dropdown."""
+    protein_tool = PANGENOME_SOFTWARES[default_software(input_type)]
+    recommended = recommended_software(input_type, relatedness)
+    children = []
+    color = "info"
+
+    if relatedness == "close":
+        children.append(html.P([
+            html.B("Recommendation: PGGB. "),
+            f"Your genomes belong to the same species (ANI ≥ {ANI_SPECIES_THRESHOLD}%): whole-genome alignments are "
+            "reliable, and a pangenome graph shows all the variation between them (genes, intergenic regions, "
+            f"SNPs and structural variants). {protein_tool} remains a faster alternative if you only need gene families.",
+        ]))
+    elif relatedness == "distant":
+        children.append(html.P([
+            html.B(f"Recommendation: {protein_tool}. "),
+            f"Below about {ANI_SPECIES_THRESHOLD}% ANI (different species or genera), large parts of the genomes no longer "
+            "align and a PGGB graph would be fragmented and hard to interpret. Comparing the proteins "
+            f"({protein_tool}) remains reliable at these distances.",
+        ]))
+    elif relatedness == "unknown":
+        children.append(html.P([
+            html.B(f"Recommendation: {protein_tool} (safe default). "),
+            f"It works whatever the distance between the genomes. If they all belong to the same species "
+            f"(ANI ≥ {ANI_SPECIES_THRESHOLD}%), PGGB gives a more complete view of the variation.",
+        ]))
+    else:
+        children.append(html.P(
+            "Tell us how closely related your genomes are to get a recommendation of the pan-genome software."
+        ))
+
+    if recommended and software and software != recommended:
+        color = "warning"
+        children.append(html.P([
+            html.B("Note: "),
+            f"you selected {PANGENOME_SOFTWARES.get(software, software)} instead of the recommended "
+            f"{PANGENOME_SOFTWARES[recommended]}. You can keep this choice"
+            + (" (PGGB on divergent genomes: expect a fragmented graph and long computation)."
+               if software == "pggb" else "."),
+        ]))
+
+    if software in SOFTWARE_NOTES:
+        children.append(html.P([html.B(f"About {PANGENOME_SOFTWARES[software]}: "), SOFTWARE_NOTES[software]],
+                               style={"fontSize": "0.9em"}))
+
+    children.append(html.P(
+        f"How to know? Genomes of the same species usually share an ANI (Average Nucleotide Identity) ≥ "
+        f"{ANI_SPECIES_THRESHOLD}%. If you are unsure, check the species names of your genomes or compute the ANI "
+        "beforehand (e.g. FastANI or skani).",
+        style={"fontSize": "0.85em", "marginBottom": 0},
+    ))
+    return children, color
+
+
+def identity_container_style(software):
+    """The minimum percentage identity is only used by PanACoTA: hidden for the other software
+    (the field stays in the page, with its default value, for the submission callback)."""
+    return {"display": "block"} if software == "panacota" else {"display": "none"}
+
+
+def software_choice_block(input_type, software_options):
+    """Question on the genome relatedness + software dropdown + recommendation, for each input type."""
+    software = default_software(input_type)
+    children, color = software_recommendation_note(input_type, None, software)
+    return html.Div([
+        html.H5("How closely related are your genomes?"),
+        dcc.Dropdown(id="genome-relatedness", options=GENOME_RELATEDNESS_OPTIONS,
+                     placeholder="Select the type of genomes to get a recommendation", style={"width": "750px"}),
+        html.Label("Used to recommend the pan-genome software: PGGB for closely related genomes, "
+                   f"{PANGENOME_SOFTWARES[software]} otherwise."),
+        html.H5("Choose the pan-genome software"),
+        dcc.Dropdown(id="software", options=software_options, value=software, style={"width": "300px"}),
+        dbc.Alert(children, id="software-recommendation", color=color,
+                  style={"marginTop": "10px", "width": "100%", "maxWidth": "1400px"}),
+        html.Div(id="identity-container", style=identity_container_style(software), children=[
+            html.H5("Minimum percentage identity:"),
+            dcc.Input(id="min-percentage-identity", type="number", placeholder="Enter minimum percentage identity",
+                      value=80, min=1, max=100, style={"width": "300px"}),
+            html.Label("Percentage identity used by PanACoTA to cluster the proteins. Must be between 1 and 100."),
+        ]),
+    ])
+
+
+def run_external_command(email_address, valid_list, min_percentage_identity, session, software,input_type, genome_relatedness=None):
 
     # Validate session to prevent injection attacks
     if not validate_session_id(session):
@@ -888,7 +1026,7 @@ def run_external_command(email_address, valid_list, min_percentage_identity, ses
         return
 
     # pan-genome software chosen at submission, displayed by panexplorer2.py
-    write_pangenome_software(session, software, min_percentage_identity, input_type)
+    write_pangenome_software(session, software, min_percentage_identity, input_type, genome_relatedness)
 
     path = UPLOAD_DIR + "/" + str(session)
 
@@ -1242,7 +1380,7 @@ def run_external_command(email_address, valid_list, min_percentage_identity, ses
                 proc.wait()
             if validate_session_id(session):
                 # written again in case the workflow has rewritten the project directory
-                write_pangenome_software(session, software, min_percentage_identity, input_type)
+                write_pangenome_software(session, software, min_percentage_identity, input_type, genome_relatedness)
                 annotate_project_genomes(os.path.join(session_dir, str(session)))
 
     except subprocess.CalledProcessError as e:
@@ -1511,9 +1649,10 @@ def register_callbacks(app):
         State("session", "data"),
         State("min-percentage-identity", "value"),
         State("input-type", "value"),
+        State("genome-relatedness", "value"),
         prevent_initial_call=True
     )
-    def go_to_pipeline_public(n_clicks, email_address, valid_list, software, session, min_percentage_identity,input_type):
+    def go_to_pipeline_public(n_clicks, email_address, valid_list, software, session, min_percentage_identity,input_type, genome_relatedness=None):
 
         if n_clicks is None:
             raise PreventUpdate
@@ -1528,7 +1667,14 @@ def register_callbacks(app):
             if email_address and email_address.strip().lower().endswith('@gmail.com'):
                 return dbc.Alert("Error: Gmail addresses are not accepted. Please use your institutional or professional email address.", color="danger") , {"display": "block"}
             return dbc.Alert("Error: Invalid email address.", color="danger") , {"display": "block"}
-        if (not min_percentage_identity or not (1 <= int(min_percentage_identity) <= 100)):
+        if software != "panacota":
+            # not used by PGGB / OrthoFinder, but the workflow script expects a valid value
+            try:
+                if not (1 <= int(min_percentage_identity) <= 100):
+                    min_percentage_identity = 80
+            except (TypeError, ValueError):
+                min_percentage_identity = 80
+        if software == "panacota" and (not min_percentage_identity or not (1 <= int(min_percentage_identity) <= 100)):
             return dbc.Alert("Error: Minimum percentage identity must be between 1 and 100.", color="danger") , {"display": "block"}
         if not validate_session_id(session):
             return dbc.Alert("Error: Invalid session.", color="danger") , {"display": "block"}
@@ -1536,7 +1682,7 @@ def register_callbacks(app):
 
         thread = threading.Thread(
             target=run_external_command,
-            args=(email_address, valid_list, min_percentage_identity, session, software,input_type),
+            args=(email_address, valid_list, min_percentage_identity, session, software,input_type, genome_relatedness),
             daemon=True
         )
         thread.start()
@@ -1563,6 +1709,29 @@ def register_callbacks(app):
         return session
 
     @app.callback(
+        Output("software", "value"),
+        Output("software-recommendation", "children"),
+        Output("software-recommendation", "color"),
+        Output("identity-container", "style"),
+        Input("genome-relatedness", "value"),
+        Input("software", "value"),
+        State("input-type", "value"),
+        prevent_initial_call=True
+    )
+    def recommend_software(relatedness, software, input_type):
+        """Preselect the recommended software when the type of genomes is chosen (the user can still change it)
+        and explain the recommendation."""
+        triggered = [t["prop_id"] for t in (dash.callback_context.triggered or [])]
+        new_software = dash.no_update
+        if "genome-relatedness.value" in triggered:
+            recommended = recommended_software(input_type, relatedness)
+            if recommended and recommended != software:
+                new_software = recommended
+                software = recommended
+        children, color = software_recommendation_note(input_type, relatedness, software)
+        return new_software, children, color, identity_container_style(software)
+
+    @app.callback(
         Output("input-options", "children"),
         Input("input-type", "value"),
         Input("session", "data"),
@@ -1572,8 +1741,7 @@ def register_callbacks(app):
         if input_type == "public":
             return html.Div([
                 #dcc.Input(id="session", type="hidden", value=str(session)),
-                html.H5("Choose the pan-genome software"),
-                dcc.Dropdown(id="software", options=[{"label": "PanACoTA (faster)", "value": "panacota"}, {"label": "PGGB (Pan Genome Graph Builder)", "value": "pggb"}], value="panacota", style={"width":"300px"}),
+                software_choice_block(input_type, [{"label": "PanACoTA (faster)", "value": "panacota"}, {"label": "PGGB (Pan Genome Graph Builder)", "value": "pggb"}]),
 
                 html.H5("Public genomes. Enter a list of assembly accessions (GCA or GCF). Must be annotated (up to 200 genomes)"),
                 dcc.Dropdown(id="GCA_GCF", options=[{"label": "GCA (GenBank assembly)", "value": "GCA"}, {"label": "GCF (RefSeq assembly)", "value": "GCF"}], value="GCA", style={"width":"300px"}),
@@ -1590,8 +1758,7 @@ def register_callbacks(app):
             MAX_GENOMES = 200
             return html.Div([
                 #dcc.Input(id="session", type="hidden", value=str(session)),
-                html.H5("Choose the pan-genome software"),
-                dcc.Dropdown(id="software", options=[{"label": "PanACoTA (faster)", "value": "panacota"}, {"label": "PGGB (Pan Genome Graph Builder)", "value": "pggb"}], value="panacota", style={"width":"300px"}),
+                software_choice_block(input_type, [{"label": "PanACoTA (faster)", "value": "panacota"}, {"label": "PGGB (Pan Genome Graph Builder)", "value": "pggb"}]),
                 html.Br(),
                 html.H5("Step 1/3: Upload your own genomes. Must be annotated (up to 200 genomes)"),
                 html.Label("Upload genbank files (accepted extension: .gb, .gbk, .gbff, .genbank). Selection of multiple files is possible. Must be annotated genomes. "),
@@ -1623,8 +1790,7 @@ def register_callbacks(app):
             MAX_GENOMES = 20
             return html.Div([
                 #dcc.Input(id="session", type="hidden", value=str(session)),
-                html.H5("Choose the pan-genome software"),
-                dcc.Dropdown(id="software", options=[{"label": "Orthofinder", "value": "orthofinder"}, {"label": "PGGB (Pan Genome Graph Builder)", "value": "pggb"}], value="orthofinder", style={"width":"300px"}),
+                software_choice_block(input_type, [{"label": "Orthofinder", "value": "orthofinder"}, {"label": "PGGB (Pan Genome Graph Builder)", "value": "pggb"}]),
 
                 html.H5("Step 1/3: Eukaryotic genomes. Upload your own annotated genomes (FASTA + GFF files) (up to 20 genomes)"),
                 html.Label("For each genome, upload a gzipped FASTA file of the genome sequence + a GFF annotation file."),
