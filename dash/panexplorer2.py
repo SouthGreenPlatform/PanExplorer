@@ -365,6 +365,24 @@ columnDefs_segments = [
     {"field": "Genomes", "headerName": "Present in (strain-specific)", "filter": "agTextColumnFilter", "flex": 1},
 ]
 
+columnDefs_pangwas_segments = [
+    {"field": "Node", "headerName": "Segment/Node", "filter": "agTextColumnFilter", "pinned": "left", "width": 140},
+    {"field": "Chrom", "headerName": "Chrom", "filter": "agTextColumnFilter", "width": 100},
+    {"field": "Start", "headerName": "Start on reference", "filter": "agNumberColumnFilter", "type": "numericColumn", "width": 140},
+    {"field": "End", "headerName": "End on reference", "filter": "agNumberColumnFilter", "type": "numericColumn", "width": 140},
+    {"field": "Size", "headerName": "Size (bp)", "filter": "agNumberColumnFilter", "type": "numericColumn", "width": 110},
+    {"field": "Odds_ratio", "filter": "agNumberColumnFilter", "width": 120},
+    {"field": "Naive_p", "filter": "agNumberColumnFilter", "width": 130},
+    {"field": "Bonferroni_p", "filter": "agNumberColumnFilter", "width": 130},
+    {"field": "Benjamini_H_p", "filter": "agNumberColumnFilter", "width": 130},
+    {"field": "Number_pos_present_in", "headerName": "Group: present", "filter": "agNumberColumnFilter", "width": 130},
+    {"field": "Number_pos_not_present_in", "headerName": "Group: absent", "filter": "agNumberColumnFilter", "width": 130},
+    {"field": "Number_neg_present_in", "headerName": "Others: present", "filter": "agNumberColumnFilter", "width": 130},
+    {"field": "Number_neg_not_present_in", "headerName": "Others: absent", "filter": "agNumberColumnFilter", "width": 130},
+    {"field": "Pattern", "headerName": "PAV pattern", "filter": "agTextColumnFilter", "width": 120},
+    {"field": "Segments_with_pattern", "headerName": "Segments with this pattern", "filter": "agNumberColumnFilter", "width": 170},
+]
+
 columnDefs_snps = [
     {"field": "SNP", "headerName": "SNP", "filter": "agTextColumnFilter", "pinned": "left", "width": 150},
     {"field": "Chrom", "headerName": "Chrom", "filter": "agTextColumnFilter", "width": 110},
@@ -2511,6 +2529,33 @@ html.Div(id='genes-cog-results', style={'display': 'none'}, children=[
                                 style= {"padding":"15px"}
                             )]),
 analysis_level(2, "Downstream analyses", "computed on the rows displayed or selected in the tables above", [html.Div(analysis_bar_segments(), style={'paddingLeft': '30px', 'paddingRight': '30px', 'paddingBottom': '10px'}),
+html.Div(id='segments-pangwas-results', style={'display': 'none', 'paddingLeft': '15px'}, children=[
+    html.H5(id='segments-pangwas-header', style={'color': '#1f4e79', 'paddingTop': '10px'}),
+    html.Small("Segments sharing exactly the same presence/absence pattern are tested once (Scoary): the corrected "
+               "p-values (Bonferroni, Benjamini-Hochberg) are computed on the number of distinct patterns. Only segments "
+               "traversed by the reference genome are analysed: if the reference is not in the group, associated segments "
+               "are mostly segments absent from the group (odds ratio < 1).", style={"color": "grey"}),
+    dbc.Row([
+        dbc.Col(dbc.Card([dbc.CardBody([
+            dcc.Loading(dag.AgGrid(
+                id="table_pangwas_segments",
+                rowData=[],
+                getRowId="params.data.Node",
+                columnDefs=columnDefs_pangwas_segments,
+                defaultColDef={"sortable": True, "resizable": True, "filter": True},
+                style={"height": "450px", "width": "100%"},
+                dashGridOptions={"pagination": True, "paginationPageSize": 20, "animateRows": False},
+            )),
+            html.Button("Download results", id="download_pangwas_segments", className="thin-button", n_clicks=0),
+            dcc.Download(id="download-pangwas-segments"),
+        ], style={"textAlign": "left"})],
+            style={"padding": "0", "backgroundColor": "transparent", "border": "none"}), width=6),
+        dbc.Col(dbc.Card([dbc.CardBody([dcc.Loading(dcc.Graph(id="pangwas_segments_figure"))],
+                                       style={"textAlign": "center"})],
+            style={"borderRadius": "16px", "overflow": "hidden", "border": "none",
+                   "boxShadow": "0 6px 15px rgba(0,0,0,.15)"}), width=6),
+    ], style={"padding": "15px"}),
+]),
 html.Div(id='segments-clustering-results', style={'display': 'none', 'paddingLeft': '15px'}, children=[
     html.H5(id='segments-clustering-header', style={'color': '#1f4e79', 'paddingTop': '10px'}),
     html.Div(id='tree_tab_content_segments', children=[
@@ -3877,7 +3922,7 @@ def _clinker_read_genes(gene_file):
                     record += 1
                     continue
                 m = re.match(r"^<?(\d+)\.\.>?(\d+)$", p[0].strip())
-                if not header or not m:
+                if not header or not m or "Strand" not in header or header["Strand"] >= len(p):
                     continue
                 def col(name):
                     i = header.get(name)
@@ -3892,7 +3937,8 @@ def _clinker_read_genes(gene_file):
                 by_locus.setdefault(locus, []).append({
                     "id": col("Synonym") or ids[0], "ids": ids, "gene": col("Gene"),
                     "start": int(m.group(1)), "end": int(m.group(2)),
-                    "strand": -1 if col("Strand") == "-" else 1, "product": col("Product")})
+                    # read the strand directly: col() turns "-" into "" (empty Gene/COG fields)
+                    "strand": -1 if p[header["Strand"]].strip() == "-" else 1, "product": col("Product")})
     index = {}
     for locus, genes in by_locus.items():
         genes.sort(key=lambda g: (g["start"], g["end"]))
@@ -11444,6 +11490,7 @@ def _old_build_segments_pcoa_figure(session, reference):
     Output('segments-clustering-results', 'style', allow_duplicate=True),
     Output('segments-clustering-header', 'children'),
     Output('run-clustering-segments-status', 'children'),
+    Output('segments-pangwas-results', 'style', allow_duplicate=True),
     Input('run-clustering-segments', 'n_clicks'),
     Input('recalculate-clustering-segments', 'n_clicks'),
     State('table_segments_list', 'virtualRowData'),
@@ -11455,7 +11502,11 @@ def _old_build_segments_pcoa_figure(session, reference):
     State('colorizing_tree1-segments', 'value'),
     prevent_initial_call=True
 )
-def update_clustering_segments(n_run, n_recalc, v1, r1, method, parameter, session, reference, colorizing_tree):
+def update_clustering_segments(*args):
+    return (*_update_clustering_segments_impl(*args), {'display': 'none'})
+
+
+def _update_clustering_segments_impl(n_run, n_recalc, v1, r1, method, parameter, session, reference, colorizing_tree):
     """Hierarchical clustering of the genomes, on demand, based on the segments currently
     displayed in the selected table (after the filters applied in the table)."""
     if not session or not reference or not (n_run or n_recalc):
@@ -13131,6 +13182,8 @@ def analysis_bar_genes():
 def analysis_bar_segments():
     return analysis_bar("segments", [
         html.Button("Hierarchical clustering", id="run-clustering-segments", className="pe-btn-cta", n_clicks=0),
+        html.Button("Pan-GWAS", id="pangwas-segments", className="pe-btn-cta", n_clicks=0, disabled=True,
+                    title="Select a group of genomes first (PAV pattern)"),
     ])
 
 
@@ -13169,6 +13222,247 @@ def _register_count_callback(prefix, table, unit):
 
 _register_count_callback("genes", "table_pangenes", "genes")
 _register_count_callback("segments", "table_segments_list", "segments")
+
+
+# ---------- Pan-GWAS on the segments of the pangenome graph (Scoary, same principle as for genes) ----------
+SEGMENTS_PANGWAS_MAX_ROWS = 20000      # rows sent to the table (complete results: 'Download results')
+SCOARY_ROARY_COLUMNS = ["Non-unique Gene name", "Annotation", "No. isolates", "No. sequences",
+                        "Avg sequences per isolate", "Genome Fragment", "Order within Fragment",
+                        "Accessory Fragment", "Accessory Order with Fragment", "QC", "Min group size nuc",
+                        "Max group size nuc", "Avg group size nuc"]
+
+
+def _segments_pangwas_compute(session, reference, specific_to, node_ids=None):
+    """Scoary on the segment PAV matrix (<prefix>.node_pav.binary.csv) with trait = 1 for the genomes of
+    specific_to. Segments with the same PAV pattern are tested once (one Scoary 'gene' per distinct pattern),
+    then the results are given back to every segment. Returns (results dataframe, info dict).
+    Writes <prefix>.pangwas.tsv (complete results) and <tmp>/<session>.scoary_results2.txt (read by the
+    PAV matrix of segments to draw the p-values under the matrix)."""
+    prefix = segments_clustering_prefix(session, reference)
+    binary_file = prefix + ".node_pav.binary.csv"
+    if not os.path.exists(binary_file) or os.path.getsize(binary_file) == 0:
+        raise ValueError("No segment PAV matrix available.")
+    df = pd.read_csv(binary_file, index_col=0)
+    df.index = df.index.astype(str)
+    df.columns = [str(c) for c in df.columns]
+    df = df.loc[:, ~pd.Index(df.columns).duplicated()]
+    if node_ids is not None:
+        df = df[df.index.isin(set(str(n) for n in node_ids))]
+    strains = list(df.columns)
+    group = set(str(g) for g in specific_to or [])
+    nb_group = sum(1 for s in strains if s in group)
+    if nb_group == 0:
+        raise ValueError("None of the genomes of the selected group is in the segment PAV matrix.")
+    if nb_group == len(strains):
+        raise ValueError("All the genomes are in the selected group: no genome left to compare with.")
+    if df.empty:
+        raise ValueError("No segment to analyse.")
+
+    presence = df.fillna(0).values > 0
+    nb_present = presence.sum(axis=1)
+    informative = (nb_present > 0) & (nb_present < len(strains))   # core / absent segments: nothing to test
+    presence = presence[informative]
+    nodes = df.index[informative]
+    info = {"nb_segments": int(len(df)), "nb_informative": int(len(nodes)), "nb_patterns": 0,
+            "nb_group": nb_group, "nb_others": len(strains) - nb_group}
+    empty = pd.DataFrame(columns=[c["field"] for c in columnDefs_pangwas_segments] + ["log_pval"])
+    if len(nodes) == 0:
+        return empty, info
+
+    patterns, inverse = np.unique(presence, axis=0, return_inverse=True)
+    inverse = np.asarray(inverse).ravel()
+    pattern_ids = np.array([f"pattern_{i + 1}" for i in range(len(patterns))])
+    info["nb_patterns"] = int(len(patterns))
+
+    # Scoary input (Roary format: 14 first columns, then one column per genome, empty cell = absent)
+    scoary_input = pd.DataFrame(np.where(patterns, "1", ""), columns=strains)
+    for i, col in enumerate(SCOARY_ROARY_COLUMNS):
+        scoary_input.insert(i, col, "")
+    scoary_input.insert(0, "Gene", pattern_ids)
+    scoary_input.to_csv(prefix + ".scoary_input.csv", index=False)
+    with open(prefix + ".traits.csv", "w") as fh:
+        fh.write(",Trait1\n")
+        for strain in strains:
+            fh.write(f"{strain},{1 if strain in group else 0}\n")
+
+    out_dir = prefix + ".scoary_output"
+    shutil.rmtree(out_dir, ignore_errors=True)
+    os.makedirs(out_dir, exist_ok=True)
+    t0 = time_module.time()
+    res = subprocess.run([scoary_exe, "-g", prefix + ".scoary_input.csv", "-t", prefix + ".traits.csv", "-o", out_dir],
+                         capture_output=True, text=True)
+    logger.warning("Pan-GWAS of segments (Scoary, %d patterns for %d segments): %.1f s",
+                   len(patterns), len(nodes), time_module.time() - t0)
+    if res.returncode != 0:
+        logger.warning("Scoary failed (segments): %s", (res.stderr or "")[-2000:])
+        raise ValueError("Scoary failed: " + ((res.stderr or "").strip().splitlines() or ["unknown error"])[-1])
+    result_files = sorted(glob.glob(out_dir + "/*results.csv"), key=os.path.getmtime)
+    if not result_files:
+        return empty, info
+    df_res = pd.read_csv(result_files[-1], dtype={"Gene": str})
+    df_res = df_res.drop(columns=[c for c in ("Non-unique Gene name", "Annotation") if c in df_res.columns])
+
+    df_seg = pd.DataFrame({"Node": nodes, "Pattern": pattern_ids[inverse]})
+    df_seg["Segments_with_pattern"] = df_seg.groupby("Pattern")["Node"].transform("size")
+    df_seg = df_seg.merge(df_res.rename(columns={"Gene": "Pattern"}), on="Pattern", how="inner")
+
+    # positions on the reference (table of segments, else node_positions.tsv) and size
+    pos_cols = ["Node", "Chrom", "Start", "End", "Size"]
+    df_pos = None
+    for f in (prefix + ".segments_list.tsv", prefix + ".node_positions.tsv"):
+        if os.path.exists(f) and os.path.getsize(f) > 0:
+            df_pos = pd.read_csv(f, sep="\t", dtype={"Node": str, "Chrom": str})
+            break
+    if df_pos is not None and "Node" in df_pos.columns:
+        df_pos = df_pos.drop_duplicates(subset="Node")[[c for c in pos_cols if c in df_pos.columns]]
+        df_seg = df_seg.merge(df_pos, on="Node", how="left")
+    for c in pos_cols[1:]:
+        if c not in df_seg.columns:
+            df_seg[c] = None
+
+    df_seg["Naive_p"] = pd.to_numeric(df_seg["Naive_p"], errors="coerce")
+    df_seg["log_pval"] = -np.log10(df_seg["Naive_p"].clip(lower=1e-300))
+    df_seg["_start"] = pd.to_numeric(df_seg["Start"], errors="coerce")
+    df_seg = df_seg.sort_values(["Naive_p", "Chrom", "_start"], na_position="last").drop(columns="_start")
+    first = [c["field"] for c in columnDefs_pangwas_segments]
+    df_seg = df_seg[first + [c for c in df_seg.columns if c not in first]]
+    df_seg.to_csv(prefix + ".pangwas.tsv", sep="\t", index=False)
+    # p-values shown under the PAV matrix of segments at its next redraw (same as scoary_results.txt for genes)
+    df_seg[["Node", "Naive_p", "Bonferroni_p", "Odds_ratio"]].to_csv(
+        tmp_dir + "/" + str(session) + ".scoary_results2.txt", index=False)
+    return df_seg, info
+
+
+def _segments_pangwas_figure(df):
+    """Manhattan plot: -log10(naive p) along the reference (chromosomes side by side)."""
+    if df is None or df.empty:
+        return message_figure("No segment associated with the trait (naive p < 0.05)")
+    d = df.copy()
+    d["Start"] = pd.to_numeric(d["Start"], errors="coerce")
+    d["End"] = pd.to_numeric(d["End"], errors="coerce")
+    d = d[d["Start"].notna()]
+    if d.empty:
+        return message_figure("Associated segments have no position on the reference")
+    d["Chrom"] = d["Chrom"].fillna("").astype(str)
+    chroms = sorted(d["Chrom"].unique(), key=natural_key)
+    fig = go.Figure()
+    offset, tickvals = 0, []
+    colors = ["#1f4e79", "#7e099b"]
+    for i, chrom in enumerate(chroms):
+        sub = d[d["Chrom"] == chrom]
+        x = sub["Start"] + offset
+        tickvals.append(offset + (sub["Start"].min() + sub["End"].max()) / 2)
+        custom = sub[["Node", "Chrom", "Start", "Size", "Odds_ratio", "Naive_p", "Bonferroni_p"]].astype(str).values
+        fig.add_trace(go.Scattergl(
+            x=x, y=sub["log_pval"], mode="markers", name=chrom or "reference",
+            marker=dict(size=7, color=colors[i % 2], opacity=0.8), customdata=custom,
+            hovertemplate=("Segment %{customdata[0]}<br>Chrom %{customdata[1]}, start %{customdata[2]}"
+                           "<br>Size %{customdata[3]} bp<br>Odds ratio %{customdata[4]}"
+                           "<br>Naive p %{customdata[5]}<br>Bonferroni p %{customdata[6]}<extra></extra>")))
+        offset += float(sub["End"].max() if sub["End"].notna().any() else sub["Start"].max())
+    many = len(chroms) > 1
+    fig.update_layout(
+        title="Manhattan plot of the segments associated with the trait<br>(position of the segments on the reference genome)",
+        showlegend=False, height=500,
+        xaxis=dict(title="Chromosome of the reference" if many else "Position on the reference (bp)",
+                   tickmode="array" if many else "auto", tickvals=tickvals if many else None,
+                   ticktext=chroms if many else None),
+        yaxis=dict(title="-log10(naive p-value)"))
+    return fig
+
+
+def _records_for_grid(df):
+    # odds ratio = Inf when a cell of the 2x2 table is 0 (not valid JSON as a number)
+    df = df.astype(object).where(pd.notna(df), None)
+    for col in df.columns:
+        df[col] = [("Inf" if v > 0 else "-Inf") if isinstance(v, float) and np.isinf(v) else v for v in df[col]]
+    return df.to_dict("records")
+
+
+@app.callback(
+    Output("table_pangwas_segments", "rowData"),
+    Output("pangwas_segments_figure", "figure"),
+    Output("segments-pangwas-results", "style", allow_duplicate=True),
+    Output("segments-pangwas-header", "children"),
+    Output("pangwas-segments-status", "children"),
+    Output("segments-clustering-results", "style", allow_duplicate=True),
+    Input("pangwas-segments", "n_clicks"),
+    State("table_segments_list", "virtualRowData"),
+    State("table_segments_list", "rowData"),
+    State("current_session", "value"),
+    State("reference", "value"),
+    State("specific_to", "value"),
+    prevent_initial_call=True
+)
+def pangwas_segments(click, v1, r1, session, reference, specific_to):
+    if not click or not session or not reference or not validate_session_id(session):
+        raise PreventUpdate
+    shown = {'display': 'block', 'paddingLeft': '15px'}
+    hidden = {'display': 'none'}
+    if not specific_to:
+        return [], message_figure("No group of genomes selected"), shown, "Select a group of genomes first (PAV pattern).", "", hidden
+    # same segments as the other analyses: those of the table when it is filtered, otherwise all the
+    # segments analysed (chromosome and minimal size chosen above; the table itself may be truncated)
+    node_ids, label = None, "all segments analysed"
+    if r1 and v1 is not None and len(v1) < len(r1):
+        node_ids = [str(r.get("Node")) for r in v1 if r.get("Node") is not None]
+        label = "filtered segments"
+    try:
+        df, info = _segments_pangwas_compute(session, reference, specific_to, node_ids)
+    except Exception as e:
+        logger.warning("Pan-GWAS of segments: %s", e)
+        return [], message_figure("Pan-GWAS not possible"), shown, f"Pan-GWAS not possible: {e}", "", hidden
+    nb_patterns = df["Pattern"].nunique() if not df.empty else 0
+    header = (f"Pan-GWAS (Scoary): association between segments and the {info['nb_group']} selected genomes "
+              f"(trait = 1) vs the {info['nb_others']} other genomes (trait = 0) - {len(df):,} associated segments "
+              f"({nb_patterns:,} PAV patterns), {info['nb_informative']:,} variable segments tested out of "
+              f"{info['nb_segments']:,} ({label}, {info['nb_patterns']:,} distinct patterns)")
+    if len(df) > SEGMENTS_PANGWAS_MAX_ROWS:
+        header += f". Table: {SEGMENTS_PANGWAS_MAX_ROWS:,} best segments displayed, 'Download results' for the full list"
+    return (_records_for_grid(df.head(SEGMENTS_PANGWAS_MAX_ROWS)), _segments_pangwas_figure(df),
+            shown, header, "", hidden)
+
+
+@app.callback(
+    Output("download-pangwas-segments", "data"),
+    Input("download_pangwas_segments", "n_clicks"),
+    State("current_session", "value"),
+    State("reference", "value"),
+    prevent_initial_call=True
+)
+def download_pangwas_segments(n, session, reference):
+    if not n or not session or not reference:
+        raise PreventUpdate
+    f = segments_clustering_prefix(session, reference) + ".pangwas.tsv"
+    if not os.path.exists(f):
+        raise PreventUpdate
+    return dcc.send_file(f, filename="segments_pangwas.tsv")
+
+
+# Pan-GWAS of segments only available when a group of genomes is selected (as for genes)
+@app.callback(
+    Output("pangwas-segments", "disabled"),
+    Output("pangwas-segments", "title"),
+    Input("specific_to", "value"),
+)
+def toggle_pangwas_segments_button(specific_to):
+    if specific_to:
+        return False, "Association between segments and the selected group of genomes (Scoary)"
+    return True, "Select a group of genomes first (PAV pattern)"
+
+
+# Results no longer valid when the group, the chromosome / size of segments or the project change
+@app.callback(
+    Output("segments-pangwas-results", "style", allow_duplicate=True),
+    Input("specific_to", "value"),
+    Input("segments_version", "data"),
+    Input("current_session", "value"),
+    prevent_initial_call=True
+)
+def hide_segments_pangwas_results(specific_to, version, session):
+    if ctx.triggered_id == "specific_to" and session and validate_session_id(session):
+        _unlink_quiet(tmp_dir + "/" + str(session) + ".scoary_results2.txt")
+    return {'display': 'none'}
 _register_count_callback("snps", "table_snps_list", "SNPs")
 
 
