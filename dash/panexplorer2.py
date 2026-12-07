@@ -3394,6 +3394,13 @@ html.Div(id='snps-snmf-results', style={'display': 'none', 'paddingLeft': '15px'
         dcc.Loading(html.Img(id='haplo-network-snps', style={"width": "90%", "height": "auto"})),
     ], style={"textAlign": "center"})], style={"borderRadius": "16px","overflow": "hidden","border": "none","boxShadow": "0 6px 15px rgba(0,0,0,.15)"}))],
         style={"padding": "15px"}),
+    dbc.Row([dbc.Col(dbc.Card([dbc.CardBody([
+        html.H5("Geographic distribution of sNMF populations"),
+        html.Small("Each pie chart = the genomes of one location (GPS coordinates, or country); "
+                   "slices = sNMF population (highest K) of these genomes.", style={"color": "grey"}),
+        dcc.Loading(html.Div(id='geo_pie_snmf')),
+    ], style={"textAlign": "center"})], style={"borderRadius": "16px","overflow": "hidden","border": "none","boxShadow": "0 6px 15px rgba(0,0,0,.15)"}))],
+        style={"padding": "15px"}),
     analysis_level(3, "Population genetics", "per group: diversity statistics, FST and group-specific variants", [popgen_bar(), popgen_results_layout()]),
 
 ])]),
@@ -10294,22 +10301,27 @@ def build_upset_plot(df_binary, title,feature):
     return upset_plot
 
 
-def build_geo_pie_clusters(session, clusters_path=None, map_id="geo_pie_clusters_map"):
+def build_geo_pie_clusters(session, clusters_path=None, map_id="geo_pie_clusters_map",
+                           df_clusters=None, group_color_map=None, group_word="cluster"):
     """Carte Leaflet (comme celle du haut de page) avec, pour chaque pays,
     un camembert (mini pie chart en CSS, sous forme d'icone HTML) montrant
     la proportion des clusters (HierarchicalClustering) parmi les souches
     de ce pays. Le diametre du camembert est proportionnel (en surface)
-    au nombre de souches presentes dans le pays."""
+    au nombre de souches presentes dans le pays.
+    Reutilisee pour les populations sNMF : df_clusters (colonnes strain /
+    HierarchicalClustering) passe directement, group_color_map = fonction
+    de couleurs (category_color_map par defaut), group_word = libelle."""
 
     metadata_path = tmp_dir + "/" + str(session) + ".df_metadata3.csv"
     if clusters_path is None:
         clusters_path = tmp_dir + "/" + str(session) + ".clusters.tsv"
 
-    if not (os.path.exists(metadata_path) and os.path.exists(clusters_path)):
+    if not os.path.exists(metadata_path) or (df_clusters is None and not os.path.exists(clusters_path)):
         return html.Div("No data available yet.", style={"padding": "20px"})
 
     df_metadata = pd.read_csv(metadata_path)
-    df_clusters = pd.read_csv(clusters_path, sep="\t")
+    if df_clusters is None:
+        df_clusters = pd.read_csv(clusters_path, sep="\t")
 
     if "Country" not in df_metadata.columns:
         return html.Div("No 'Country' column found in metadata.", style={"padding": "20px"})
@@ -10321,8 +10333,8 @@ def build_geo_pie_clusters(session, clusters_path=None, map_id="geo_pie_clusters
         return html.Div("No data available yet.", style={"padding": "20px"})
 
     df_merged["HierarchicalClustering"] = df_merged["HierarchicalClustering"].astype(str)
-    all_clusters = sorted(df_merged["HierarchicalClustering"].unique())
-    cluster_colors = category_color_map(all_clusters)
+    all_clusters = sorted(df_merged["HierarchicalClustering"].unique(), key=natural_key)
+    cluster_colors = (group_color_map or category_color_map)(all_clusters)
 
     # Using GPS location
     if "GPS_coordinates" in df_metadata.columns:
@@ -10385,7 +10397,7 @@ def build_geo_pie_clusters(session, clusters_path=None, map_id="geo_pie_clusters
 
         strain_word = "strain" if total == 1 else "strains"
         tooltip_text = country + ": " + str(total) + " " + strain_word + " - " + ", ".join(
-            "cluster " + r["HierarchicalClustering"] + " (" + str(r["n"]) + ")"
+            (group_word + " " if group_word else "") + r["HierarchicalClustering"] + " (" + str(r["n"]) + ")"
             for _, r in sub.iterrows()
         )
 
@@ -10419,7 +10431,7 @@ def build_geo_pie_clusters(session, clusters_path=None, map_id="geo_pie_clusters
                 "borderRadius": "50%", "backgroundColor": cluster_colors[c],
                 "marginRight": "6px",
             }),
-            html.Span("Cluster " + c, style={"marginRight": "14px", "fontWeight": "600"}),
+            html.Span((group_word.capitalize() + " " if group_word else "") + c, style={"marginRight": "14px", "fontWeight": "600"}),
         ], style={"display": "inline-flex", "alignItems": "center"})
         for c in all_clusters
     ]
@@ -14044,6 +14056,26 @@ def download_snmf_assignation(n, session):
     if not rows:
         raise PreventUpdate
     return dcc.send_data_frame(pd.DataFrame(rows).to_csv, "snmf_assignation.tsv", sep="\t", index=False)
+
+
+# Geographic distribution of the sNMF populations (same map as for the hierarchical clustering of genes)
+@app.callback(
+    Output("geo_pie_snmf", "children"),
+    Input("snps-snmf-header", "children"),
+    State("current_session", "value"),
+    prevent_initial_call=True
+)
+def update_geo_pie_snmf(header, session):
+    if not session:
+        raise PreventUpdate
+    rows = [r for r in snmf_assignation_records(session)
+            if r.get("population") not in ("NA", "sNMF failed") and not is_missing_category(r.get("population"))]
+    if not rows:
+        return html.Div("sNMF not computed yet (or failed).", style={"padding": "20px"})
+    df_pop = pd.DataFrame({"strain": [r["strain"] for r in rows],
+                           "HierarchicalClustering": [r["population"] for r in rows]})
+    return build_geo_pie_clusters(session, map_id="geo_pie_snmf_map", df_clusters=df_pop,
+                                  group_color_map=population_color_map, group_word="")
 
 
 # Cluster column of the assignation tables colored as in the PCoA / tree / haplotype network
