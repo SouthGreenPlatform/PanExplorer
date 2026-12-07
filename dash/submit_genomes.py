@@ -362,15 +362,14 @@ def summarize_records(records, original_name, stored_filename):
 
     cds_count = 0
     gene_count = 0
-    country = ""
     for record in records:
         for feature in record.features:
             if feature.type == "CDS":
                 cds_count += 1
             elif feature.type == "gene":
                 gene_count += 1
-            elif feature.type == "source":
-                country = feature.qualifiers.get("country", ["unknown"])[0]
+    # /country was renamed /geo_loc_name by INSDC: read both, first non-empty value of all the records
+    country = source_metadata_from_records(records).get("Country", "")
 
     return {
         "File name": original_name,
@@ -657,13 +656,197 @@ def parse_lat_lon(value):
     return None
 
 
+# GenBank /source qualifiers (and NCBI BioSample attributes) copied into metadata.xls
+# qualifier -> metadata.xls column ; /country and /geo_loc_name (new INSDC name) both go to Country
+SOURCE_METADATA_QUALIFIERS = {
+    "geo_loc_name": "Country",
+    "country": "Country",
+    "lat_lon": "lat_lon",
+    "isolation_source": "Isolation_source",
+    "collection_date": "Collection_year",
+    "organism": "Organism",
+    "host": "Host",
+}
+METADATA_EXTRA_COLUMNS = ["Host", "Isolation_source", "Collection_year", "Latitude", "Longitude"]
+
+# Continent of the INSDC country names (/country, /geo_loc_name: "Country: region"). countryinfo is
+# used for the names absent from this table.
+def _build_country_table():
+    """{lowercase INSDC country name: continent}."""
+    table = {}
+    vocabulary = {
+        "Africa": ["algeria", "angola", "benin", "botswana", "burkina faso", "burundi", "cabo verde", "cape verde",
+                   "cameroon", "cameroun", "central african republic", "chad", "comoros", "congo",
+                   "democratic republic of the congo", "republic of the congo", "djibouti", "egypt",
+                   "equatorial guinea", "eritrea", "eswatini", "swaziland", "ethiopia", "gabon", "gambia", "ghana",
+                   "guinea", "guinea-bissau", "ivory coast", "cote d'ivoire", "côte d'ivoire", "kenya", "lesotho",
+                   "liberia", "libya", "madagascar", "malawi", "mali", "mauritania", "mauritius", "mayotte",
+                   "morocco", "mozambique", "namibia", "niger", "nigeria", "reunion", "réunion", "rwanda",
+                   "saint helena", "sao tome and principe", "senegal", "seychelles", "sierra leone", "somalia",
+                   "south africa", "south sudan", "sudan", "tanzania", "togo", "tunisia", "uganda",
+                   "western sahara", "zambia", "zimbabwe"],
+        "Asia": ["afghanistan", "armenia", "azerbaijan", "bahrain", "bangladesh", "bhutan", "brunei", "cambodia",
+                 "china", "georgia", "hong kong", "india", "indonesia", "iran", "iraq", "israel", "japan", "jordan",
+                 "kazakhstan", "kuwait", "kyrgyzstan", "laos", "lebanon", "macau", "malaysia", "maldives",
+                 "mongolia", "myanmar", "burma", "nepal", "north korea", "oman", "pakistan", "palestine",
+                 "philippines", "qatar", "saudi arabia", "singapore", "south korea", "korea", "sri lanka", "syria",
+                 "taiwan", "tajikistan", "thailand", "timor-leste", "east timor", "turkmenistan",
+                 "united arab emirates", "uzbekistan", "viet nam", "vietnam", "yemen", "gaza strip", "west bank"],
+        "Europe": ["albania", "andorra", "austria", "belarus", "belgium", "bosnia and herzegovina", "bulgaria",
+                   "croatia", "cyprus", "czechia", "czech republic", "denmark", "estonia", "faroe islands",
+                   "finland", "france", "germany", "gibraltar", "greece", "guernsey", "hungary", "iceland",
+                   "ireland", "isle of man", "italy", "jersey", "kosovo", "latvia", "liechtenstein", "lithuania",
+                   "luxembourg", "malta", "moldova", "monaco", "montenegro", "netherlands", "north macedonia",
+                   "macedonia", "norway", "poland", "portugal", "romania", "russia", "san marino", "serbia",
+                   "slovakia", "slovenia", "spain", "svalbard", "sweden", "switzerland", "turkey", "turkiye",
+                   "ukraine", "united kingdom", "uk", "england", "scotland", "wales", "northern ireland",
+                   "greenland"],
+        "North America": ["usa", "united states", "united states of america", "canada", "mexico", "bermuda",
+                          "belize", "costa rica", "el salvador", "guatemala", "honduras", "nicaragua", "panama",
+                          "antigua and barbuda", "bahamas", "barbados", "cuba", "dominica", "dominican republic",
+                          "grenada", "guadeloupe", "haiti", "jamaica", "martinique", "montserrat", "puerto rico",
+                          "saint kitts and nevis", "saint lucia", "saint vincent and the grenadines",
+                          "trinidad and tobago", "turks and caicos islands", "cayman islands", "virgin islands",
+                          "british virgin islands", "aruba", "curacao", "saint pierre and miquelon"],
+        "South America": ["argentina", "bolivia", "brazil", "chile", "colombia", "ecuador",
+                          "falkland islands (islas malvinas)", "falkland islands", "french guiana", "guyana",
+                          "paraguay", "peru", "suriname", "uruguay", "venezuela"],
+        "Oceania": ["australia", "fiji", "french polynesia", "guam", "kiribati", "marshall islands", "micronesia",
+                    "micronesia, federated states of", "nauru", "new caledonia", "new zealand",
+                    "northern mariana islands", "palau", "papua new guinea", "samoa", "american samoa",
+                    "solomon islands", "tonga", "tuvalu", "vanuatu", "wallis and futuna", "cook islands", "niue",
+                    "norfolk island"],
+        "Antarctica": ["antarctica"],
+    }
+    for continent, names in vocabulary.items():
+        for name in names:
+            table[name] = continent
+    return table
+
+
+_COUNTRY_TABLE = _build_country_table()
+
+
+def continent_of_country(country):
+    """'USA: Dallas' -> 'North America' ; '' or unknown country -> ''."""
+    if is_missing_metadata(country):
+        return ""
+    name = str(country).split(":", 1)[0].strip()
+    key = re.sub(r"\s+", " ", name.lower())
+    continent = _COUNTRY_TABLE.get(key) or _COUNTRY_TABLE.get(key.replace("the ", "", 1))
+    if continent:
+        return continent
+    try:
+        from countryinfo import CountryInfo
+        info = CountryInfo(name)
+        subregion = str(info.subregion() or "")
+        region = str(info.region() or "")
+        if region == "Americas":
+            return "South America" if "South" in subregion else "North America"
+        return region
+    except Exception:
+        return ""
+
+
+def collection_year(value):
+    """Year of an INSDC /collection_date ('2019-05-12', 'May-2019', '12-May-2019', '2019-05-12T10:00Z',
+    '2018/2019' -> '2018/2019' ...); '' if no year."""
+    years = re.findall(r"(?<!\d)(1[89]\d\d|20\d\d)(?!\d)", str(value or ""))
+    if not years:
+        return ""
+    first, last = years[0], years[-1]
+    return first if first == last or "/" not in str(value) else f"{first}/{last}"
+# INSDC / BioSample null values
+_MISSING_METADATA_VALUES = {"", "unknown", "missing", "not collected", "not applicable", "not provided",
+                            "not available", "restricted access", "na", "n/a", "none", "nan", "null", "-",
+                            "missing: control sample", "missing: data agreement established pre-2023",
+                            "missing: endangered species", "missing: human-identifiable",
+                            "missing: lab stock", "missing: third party data"}
+
+
+def is_missing_metadata(value):
+    return value is None or str(value).strip().strip('"').strip().lower() in _MISSING_METADATA_VALUES
+
+
+def _add_source_metadata(meta, qualifier, value):
+    """Keep the first non-missing value of each qualifier (the first record is usually the chromosome)."""
+    col = SOURCE_METADATA_QUALIFIERS.get(qualifier)
+    if not col or col in meta:
+        return
+    value = re.sub(r"\s+", " ", str(value).strip().strip('"')).strip()
+    if is_missing_metadata(value):
+        return
+    if col == "lat_lon":
+        coords = parse_lat_lon(value)
+        if coords:
+            meta["lat_lon"] = coords
+        return
+    if col == "Collection_year":
+        value = collection_year(value)
+        if not value:
+            return
+    meta[col] = value
+
+
+def source_metadata_from_records(records):
+    """{Country, Organism, Host, Isolation_source, Collection_year, lat_lon: (lat, lon)} from the source features
+    of Biopython SeqRecords (missing keys = no usable value)."""
+    meta = {}
+    for record in records:
+        for feature in record.features:
+            if feature.type != "source":
+                continue
+            for qualifier in SOURCE_METADATA_QUALIFIERS:
+                for value in feature.qualifiers.get(qualifier, []):
+                    _add_source_metadata(meta, qualifier, value)
+    return meta
+
+
+def biosample_metadata(accession):
+    """Same keys as source_metadata_from_records, from the BioSample attributes of a public assembly
+    ('datasets summary' json written in tmp_dir by check_public_genomes). Used when the GenBank file
+    has no such qualifiers."""
+    meta = {}
+    f = os.path.join(tmp_dir, f"{accession}.json")
+    if not os.path.exists(f):
+        return meta
+    try:
+        with open(f) as fh:
+            for line in fh:
+                data = json.loads(line)
+                biosample = (data.get("assembly_info") or {}).get("biosample") or {}
+                for att in biosample.get("attributes") or []:
+                    name = str(att.get("name", "")).strip().lower()
+                    _add_source_metadata(meta, name, att.get("value"))
+                organism = (data.get("organism") or {}).get("organism_name") \
+                    or ((biosample.get("description") or {}).get("organism") or {}).get("organism_name")
+                if organism:
+                    _add_source_metadata(meta, "organism", organism)
+    except Exception as e:
+        logger.warning("Could not read the BioSample attributes in %s: %s", f, e)
+    return meta
+
+
 def genbank_stats_and_gps(path):
     """Read a GenBank file (.gb/.gbk/.gbff, gzipped or not): number of records (chromosomes, plasmids,
     contigs...), total length (bp) and the first /lat_lon found in a source feature."""
+    nb, total, meta = genbank_stats_and_metadata(path)
+    return nb, total, meta.get("lat_lon")
+
+
+def genbank_stats_and_metadata(path):
+    """Read a GenBank file (.gb/.gbk/.gbff, gzipped or not): number of records (chromosomes, plasmids,
+    contigs...), total length (bp) and the metadata of the source features (see source_metadata_from_records)."""
     opener = gzip.open if str(path).endswith(".gz") else open
-    nb, total, gps = 0, 0, None
-    lat_lon_buffer = None
+    nb, total = 0, 0
+    meta = {}
+    in_source = False          # inside a "source" feature
+    qualifier, buffer = None, None
     locus_len, seq_len, in_seq = 0, 0, False
+
+    def _flush():
+        if qualifier is not None:
+            _add_source_metadata(meta, qualifier, buffer)
 
     def _record_length():
         # length of the sequence itself (ORIGIN section) when present, else the LOCUS size
@@ -683,22 +866,31 @@ def genbank_stats_and_gps(path):
                 nb += 1
                 m = re.match(r"^LOCUS\s+\S+\s+(\d+)\s+bp", line)
                 locus_len, seq_len = (int(m.group(1)) if m else 0), 0
-            elif line.startswith("ORIGIN"):
-                in_seq = True
-            elif gps is None and "/lat_lon=" in line:
-                lat_lon_buffer = line.split("/lat_lon=", 1)[1].strip()
-                if lat_lon_buffer.count('"') >= 2 or not lat_lon_buffer.startswith('"'):
-                    gps = parse_lat_lon(lat_lon_buffer.strip('"'))
-                    lat_lon_buffer = None
-            elif lat_lon_buffer is not None:
-                # qualifier value continued on the next line
-                lat_lon_buffer += " " + line.strip()
-                if lat_lon_buffer.count('"') >= 2:
-                    gps = parse_lat_lon(lat_lon_buffer.strip('"'))
-                    lat_lon_buffer = None
+            elif line.startswith("ORIGIN") or line.startswith("CONTIG") or (line[:1].isalpha()):
+                _flush()
+                qualifier, buffer, in_source = None, None, False
+                if line.startswith("ORIGIN"):
+                    in_seq = True
+            elif len(line) > 5 and line.startswith("     ") and line[5] != " ":
+                # new feature: "     source          1..5000"
+                _flush()
+                qualifier, buffer = None, None
+                in_source = line[5:21].strip() == "source"
+            elif in_source and line.startswith("                     "):
+                text = line.strip()
+                if text.startswith("/"):
+                    _flush()
+                    qualifier, buffer = None, None
+                    key, _, value = text[1:].partition("=")
+                    if key in SOURCE_METADATA_QUALIFIERS:
+                        qualifier, buffer = key, value
+                elif qualifier is not None:
+                    # qualifier value continued on the next line
+                    buffer += " " + text
+    _flush()
     if nb:
         total += _record_length()
-    return nb, total, gps
+    return nb, total, meta
 
 
 def fasta_stats(path):
@@ -778,8 +970,13 @@ def ncbi_summary_stats(accession):
     return None
 
 
-def annotate_project_genomes(project_dir, fasta_files=None, known_stats=None):
-    """Write <project_dir>/genome_assembly_stats.tsv and add Latitude / Longitude to metadata.xls.
+def annotate_project_genomes(project_dir, fasta_files=None, known_stats=None, known_metadata=None):
+    """Write <project_dir>/genome_assembly_stats.tsv and add to metadata.xls the metadata of the GenBank source
+    features: Country (/country or /geo_loc_name, only if empty), Organism, Host, Isolation_source, Collection_year,
+    Latitude / Longitude (/lat_lon).
+    The Continent is deduced from the Country when it is empty.
+    known_metadata: optional {strain: {Country, Organism, Isolation_source, Collection_year, lat_lon}} used when
+    the GenBank file has no value (e.g. BioSample attributes of public genomes).
     fasta_files: optional {strain: fasta path} for the projects submitted as GFF + FASTA.
     known_stats: optional {strain: (nb_sequences, length)} known at submission (upload check, NCBI summary).
     The values already stored in genome_assembly_stats.tsv are kept, so that the later calls (after the
@@ -794,6 +991,7 @@ def annotate_project_genomes(project_dir, fasta_files=None, known_stats=None):
             except (TypeError, ValueError, IndexError):
                 continue
         gps = {}
+        metadata = {}
         if os.path.isdir(genomes_dir):
             # original .gbff.gz first: the .gb files are rewritten by GetSequences.pl / the workflow
             def _order(f):
@@ -803,19 +1001,27 @@ def annotate_project_genomes(project_dir, fasta_files=None, known_stats=None):
                 if not m:
                     continue
                 strain = m.group(1)
-                if strain in stats and strain in gps:
+                if strain in stats and strain in metadata:
                     continue
                 if strain in stats and f.endswith(".gb"):
-                    continue    # size already known, and no GPS in the .gb rewritten from the .gbff.gz
+                    continue    # size already known, and no metadata in the .gb rewritten from the .gbff.gz
                 try:
-                    nb, total, coords = genbank_stats_and_gps(os.path.join(genomes_dir, f))
+                    nb, total, meta = genbank_stats_and_metadata(os.path.join(genomes_dir, f))
                 except Exception as e:
                     logger.warning("Could not read %s: %s", f, e)
                     continue
                 if nb and total and strain not in stats:
                     stats[strain] = (nb, total)
-                if coords and strain not in gps:
-                    gps[strain] = coords
+                if strain not in metadata:
+                    metadata[strain] = meta
+        # values of the GenBank files first, then the ones given by the caller (BioSample...)
+        for strain, meta in (known_metadata or {}).items():
+            merged = dict(meta or {})
+            merged.update(metadata.get(str(strain), {}))
+            metadata[str(strain)] = merged
+        for strain, meta in metadata.items():
+            if meta.get("lat_lon"):
+                gps[strain] = meta["lat_lon"]
         for strain, fasta in (fasta_files or {}).items():
             if strain not in stats and os.path.exists(fasta):
                 try:
@@ -832,18 +1038,39 @@ def annotate_project_genomes(project_dir, fasta_files=None, known_stats=None):
                              columns=["strain", "nb_sequences", "length"]).to_csv(stats_file, sep="\t", index=False)
 
         metadata_file = os.path.join(project_dir, "metadata.xls")
-        if gps and os.path.exists(metadata_file) and is_safe_path(metadata_file, session_dir):
-            df = pd.read_csv(metadata_file, sep="\t", dtype=str)
-            if "Latitude" not in df.columns:
-                df["Latitude"] = ""
-            if "Longitude" not in df.columns:
-                df["Longitude"] = ""
+        if os.path.exists(metadata_file) and is_safe_path(metadata_file, session_dir):
+            df = pd.read_csv(metadata_file, sep="\t", dtype=str, keep_default_na=False)
+            changed = False
+            # projects annotated before 2026-12-06 (full date): keep only the year
+            if "Collection_date" in df.columns and "Collection_year" not in df.columns:
+                df["Collection_year"] = df["Collection_date"].map(collection_year)
+                df = df.drop(columns="Collection_date")
+                changed = True
+            for col in ["Country", "Continent", "Organism"] + METADATA_EXTRA_COLUMNS:
+                if col not in df.columns:
+                    df[col] = ""
             for i, strain in df["Strain name"].astype(str).items():
-                coords = gps.get(strain) or gps.get(sanitize_filename(strain))
-                if coords and str(df.at[i, "Latitude"]).strip() in ("", "nan", "None"):
+                meta = metadata.get(strain) or metadata.get(sanitize_filename(strain)) or {}
+                for col in ["Country", "Organism"] + [c for c in METADATA_EXTRA_COLUMNS if c not in ("Latitude", "Longitude")]:
+                    if meta.get(col) and is_missing_metadata(df.at[i, col]):
+                        df.at[i, col] = meta[col]
+                        changed = True
+                if is_missing_metadata(df.at[i, "Continent"]):
+                    continent = continent_of_country(df.at[i, "Country"])
+                    if continent:
+                        df.at[i, "Continent"] = continent
+                        changed = True
+                coords = meta.get("lat_lon")
+                if coords and is_missing_metadata(df.at[i, "Latitude"]):
                     df.at[i, "Latitude"], df.at[i, "Longitude"] = str(coords[0]), str(coords[1])
-            df.to_csv(metadata_file, sep="\t", index=False)
-            os.chmod(metadata_file, 0o644)
+                    changed = True
+            # no empty extra column in metadata.xls (they would be proposed to color the graphs)
+            for col in METADATA_EXTRA_COLUMNS:
+                if df[col].map(is_missing_metadata).all():
+                    df = df.drop(columns=col)
+            if changed:
+                df.to_csv(metadata_file, sep="\t", index=False)
+                os.chmod(metadata_file, 0o644)
     except Exception as e:
         logger.error("Error while computing genome statistics / GPS coordinates: %s", e)
 
@@ -1308,10 +1535,12 @@ def run_external_command(email_address, valid_list, min_percentage_identity, ses
                                 dict_strains[accession] = safe_strain
         
         known_stats = {}
+        known_metadata = {}
         for accession, strain in dict_strains.items():
             ncbi_stats = ncbi_summary_stats(accession)
             if ncbi_stats:
                 known_stats[strain] = ncbi_stats
+            known_metadata[strain] = biosample_metadata(accession)
 
         genomes_dir = os.path.join(session_dir, session, "genomes", "genomes")
         subprocess.run(['perl', 'GetSequences.pl', '-i', genomes_dir], check=True)
@@ -1322,9 +1551,12 @@ def run_external_command(email_address, valid_list, min_percentage_identity, ses
                 f.write("Strain name\tCountry\tContinent\tOrganism\n")
                 for accession, strain in dict_strains.items():
                     country = countries.get(accession, "")
+                    if is_missing_metadata(country):
+                        country = known_metadata.get(strain, {}).get("Country", "")
                     f.write(f"{strain}\t{country}\t\t\n")
             os.chmod(metadata_file, 0o644)
-        annotate_project_genomes(os.path.join(session_dir, session), known_stats=known_stats)
+        annotate_project_genomes(os.path.join(session_dir, session), known_stats=known_stats,
+                                 known_metadata=known_metadata)
 
     try:
         script_path = os.path.join(os.path.dirname(__file__), "PanExplorer_galaxy_bioblend.py")
@@ -2072,14 +2304,7 @@ def register_callbacks(app):
 
                     contigs = len(records)
                     genome_size = sum(len(r.seq) for r in records)
-                    country = ""
-                    for r in records:
-                        for feature in r.features:
-                            if feature.type == "source":
-                                if "country" in feature.qualifiers:
-                                    country = feature.qualifiers.get("country", ["unknown"])[0]
-                                elif "geo_loc_name" in feature.qualifiers:
-                                    country = feature.qualifiers.get("geo_loc_name", ["unknown"])[0]
+                    country = source_metadata_from_records(records).get("Country", "")
 
                     genes = sum(1 for r in records for f in r.features if f.type == "gene")
                     cds = sum(1 for r in records for f in r.features if f.type == "CDS")

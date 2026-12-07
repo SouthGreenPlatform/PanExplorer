@@ -1065,7 +1065,7 @@ def parse_url_search_params(search):
 def render_page(pathname, search):
 
     if pathname == "/submit_genomes":
-        return submit_genomes.layout, ""
+        return submit_genomes.layout, "pe-content-wide"
 
     if pathname == "/browse":
         session_code, project = parse_url_search_params(search)
@@ -1206,11 +1206,12 @@ def load_project_preview(proj_title):
         default_ref = best_reference_genome(records)
         for r in records:
             r["Reference"] = (str(r.get("Strain name")) == default_ref)
+        extra_metadata_defs = _metadata_extra_column_defs(df, records)
         grid = dag.AgGrid(id="metadata_table",
                           getRowId="params.data._row_id",
                           #columnDefs=[{"field": c} for c in df.columns],
                           #style={'width': '100vh','padding': '15px'},
-                          columnDefs=columnDefs,
+                          columnDefs=columnDefs + extra_metadata_defs,
                           selectedRows=records,
                           
                           selectAll=True,
@@ -11357,6 +11358,39 @@ def matplotlib_to_svg(fig):
     buffer.seek(0)
     svg = buffer.getvalue().decode("utf-8")
     return svg
+
+def _metadata_cell(value):
+    """Value of metadata.xls shown in the genome table (None if empty)."""
+    if value is None or (isinstance(value, float) and pd.isna(value)):
+        return None
+    value = str(value).strip()
+    return value if value and value.lower() not in ("nan", "none") else None
+
+
+def _metadata_extra_column_defs(df, records):
+    """Columns of the genome table for the metadata read in the GenBank source features by submit_genomes.py
+    (Host, Isolation_source, Collection_year, Latitude / Longitude -> 'GPS coordinates'). Only the columns
+    with at least one value are shown. Fills the fields of the records."""
+    defs = []
+    for col, header, width in (("Host", "Host", 160), ("Isolation_source", "Isolation source", 180), ("Collection_year", "Collection year", 130),
+                               ("Collection_date", "Collection date", 140)):
+        if col not in df.columns:
+            continue
+        for r in records:
+            r[col] = _metadata_cell(r.get(col))
+        if any(r[col] for r in records):
+            defs.append({"field": col, "headerName": header, "filter": "agTextColumnFilter", "minWidth": width,
+                         "tooltipField": col})
+    if "Latitude" in df.columns and "Longitude" in df.columns:
+        for r in records:
+            lat, lon = _metadata_cell(r.get("Latitude")), _metadata_cell(r.get("Longitude"))
+            r["GPS_coordinates_display"] = f"{lat}, {lon}" if lat and lon else None
+        if any(r["GPS_coordinates_display"] for r in records):
+            defs.append({"field": "GPS_coordinates_display", "headerName": "GPS coordinates",
+                         "filter": "agTextColumnFilter", "minWidth": 160,
+                         "headerTooltip": "Latitude, longitude (/lat_lon of the GenBank file or BioSample)"})
+    return defs
+
 
 def get_lat(country):
     try:
