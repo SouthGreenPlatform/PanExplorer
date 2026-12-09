@@ -1,0 +1,329 @@
+/* ==========================================================================
+   PanExplorer v2 — thème général (chargé en DERNIER : nom "zzz_" = ordre alphabétique).
+   Harmonise les styles hérités (s1.css skeleton, tweak.css, style.css, custom.css,
+   panexplorer.css, zz_marker_tabs.css) avec la page d'accueil (bleu marine / vert).
+   Pour revenir en arrière : supprimer ou renommer ce fichier (aucun code Python modifié).
+   ========================================================================== */
+:root {
+  --pe-navy:       #2F4B7C;
+  --pe-navy-dark:  #1F3558;
+  --pe-navy-soft:  #EEF2F8;
+  --pe-teal:       #2E8B6F;
+  --pe-teal-dark:  #23705A;
+  --pe-teal-soft:  #E3F1EC;
+  --pe-purple:     #6C5B9E;
+  --pe-purple-soft:#F0EDF8;
+  /* on réaligne la palette de custom.css sur celle de la figure */
+  --pe-primary:      #2F4B7C;
+  --pe-primary-dark: #1F3558;
+  --pe-success:      #2E8B6F;
+  --pe-accent:       #6C5B9E;
+  --pe-text:         #1F2937;
+  --pe-text-muted:   #5B6575;
+  --pe-bg:           #F4F6FA;
+  --pe-border:       #E2E8F0;
+}
+
+/* ---------- Base : texte plus lisible ---------- */
+html, body { font-size: 16px !important; }
+body { color: var(--pe-text); line-height: 1.5; }
+p, label, li, td, th, .form-text { font-size: 1rem; }
+label { font-weight: 600; color: #374151; }
+small, .small { font-size: .9rem; }
+a { color: var(--pe-navy); }
+a:hover { color: var(--pe-teal); }
+
+/* ---------- Navbar ---------- */
+.navbar::after {
+  background: linear-gradient(90deg, var(--pe-navy), var(--pe-teal)) !important;
+  height: 3px;
+}
+.nav-item-box { font-size: 1.05rem !important; }
+.nav-item-box:hover {
+  color: var(--pe-navy) !important;
+  background-color: var(--pe-navy-soft) !important;
+}
+.nav-item-box.active {
+  color: #fff !important;
+  background-color: var(--pe-navy) !important;
+}
+
+/* ---------- Boutons ----------
+   s1.css (skeleton) met TOUS les <button> en majuscules, 11-12px, letter-spacing 1px. */
+button, input[type="button"], input[type="submit"], input[type="reset"], .button {
+  text-transform: none !important;
+  letter-spacing: normal !important;
+  font-family: var(--pe-font) !important;
+}
+.modebar-btn { text-transform: none !important; }
+
+/* Boutons secondaires (html.Button className="thin-button") */
+.thin-button {
+  display: inline-flex !important;
+  align-items: center;
+  gap: 6px;
+  height: auto !important;
+  min-height: 34px;
+  line-height: 1.2 !important;
+  padding: 6px 16px !important;
+  margin: 3px 6px 3px 0;
+  font-size: .95rem !important;
+  font-weight: 600 !important;
+  color: var(--pe-navy) !important;
+  background: #fff !important;
+  border: 1.5px solid #C9D3E3 !important;
+  border-radius: 999px !important;
+  box-shadow: 0 1px 2px rgba(17, 24, 39, .05);
+  transition: background-color .15s, border-color .15s, color .15s, box-shadow .15s, transform .1s;
+}
+.thin-button:hover {
+  background: var(--pe-navy) !important;
+  border-color: var(--pe-navy) !important;
+  color: #fff !important;
+  box-shadow: 0 4px 12px rgba(47, 75, 124, .25);
+}
+.thin-button:active { transform: scale(.98); }
+.thin-button:disabled, .thin-button[disabled] {
+  opacity: .45; cursor: not-allowed; background: #fff !important; color: var(--pe-navy) !important;
+}
+
+/* Bouton d'action principal (ex. "Display graphes", "Pan-GWAS", "COG enrichment") */
+.pe-btn-cta {
+  font-size: 1.05rem !important;
+  font-weight: 700 !important;
+  height: auto !important;
+  padding: .8rem 2rem !important;
+  color: #fff !important;
+  background: linear-gradient(135deg, var(--pe-navy) 0%, var(--pe-teal) 100%) !important;
+  border: none !important;
+  border-radius: 999px !important;
+  box-shadow: 0 8px 20px rgba(47, 75, 124, .28) !important;
+}
+.pe-btn-cta:hover, .pe-btn-cta:focus {
+  background: linear-gradient(135deg, var(--pe-navy-dark) 0%, var(--pe-teal-dark) 100%) !important;
+  box-shadow: 0 12px 26px rgba(47, 75, 124, .36) !important;
+}
+
+/* Boutons Bootstrap */
+.btn { text-transform: none !important; letter-spacing: normal !important; font-size: 1rem; }
+.btn-primary { background-color: var(--pe-navy) !important; border-color: var(--pe-navy) !important; }
+.btn-primary:hover { background-color: var(--pe-navy-dark) !important; border-color: var(--pe-navy-dark) !important; }
+.btn-success { background-color: var(--pe-teal) !important; border-color: var(--pe-teal) !important; }
+.btn-sm { font-size: .9rem !important; }
+
+/* ---------- Onglets des marqueurs (Genes / Segments / SNPs / Repeats / ANI / Defense) ----------
+   Barre "segmentée" : onglets en pastilles, l'onglet actif est plein (bleu marine). */
+.tab-container.marker-tabs, .marker-tabs {
+  display: flex !important;
+  flex-wrap: wrap;
+  gap: 8px !important;
+  padding: 8px !important;
+  background: #fff;
+  border: 1px solid var(--pe-border) !important;
+  border-radius: 16px;
+  box-shadow: 0 4px 14px rgba(17, 24, 39, .06);
+  height: auto !important;
+}
+.tab.marker-tab {
+  flex: 1 1 auto;
+  white-space: nowrap;
+  display: flex !important;
+  align-items: center;
+  justify-content: center;
+  min-height: 48px;
+  border: none !important;
+  border-radius: 11px !important;
+  background: transparent !important;
+  color: #4B5563 !important;
+  font-size: 1.02rem !important;
+  font-weight: 600 !important;
+  letter-spacing: normal !important;
+  padding: 10px 16px !important;
+  margin: 0 !important;
+  box-shadow: none !important;
+  transition: background-color .15s, color .15s;
+}
+.tab.marker-tab:hover {
+  background: var(--pe-navy-soft) !important;
+  color: var(--pe-navy) !important;
+}
+.tab.marker-tab.marker-tab--selected,
+.tab.marker-tab--selected {
+  background: var(--pe-navy) !important;
+  color: #fff !important;
+  border: none !important;
+  box-shadow: 0 6px 14px rgba(47, 75, 124, .30) !important;
+}
+.tab.marker-tab--selected span, .tab.marker-tab--selected * { color: #fff !important; }
+
+/* ---------- Sous-onglets (PAV matrix / KEGG / Macro-synteny, ...) : soulignement vert ---------- */
+.tab span { text-transform: none !important; }          /* tweak.css les mettait en majuscules */
+.tab:not(.marker-tab) {
+  background: transparent !important;
+  color: var(--pe-text-muted) !important;
+  font-size: 1.02rem !important;
+  font-weight: 600 !important;
+  border: none !important;
+  border-bottom: 3px solid transparent !important;
+}
+.tab:not(.marker-tab):hover {
+  color: var(--pe-navy) !important;
+  background: var(--pe-navy-soft) !important;
+}
+.tab--selected:not(.marker-tab) {
+  color: var(--pe-navy) !important;
+  border-bottom: 3px solid var(--pe-teal) !important;
+  font-weight: 700 !important;
+}
+.tab-container:not(.marker-tabs) {
+  border-bottom: 1px solid var(--pe-border) !important;
+}
+.tab-parent { margin: 14px 0 !important; }
+
+/* ---------- Cartes et vignettes statistiques ---------- */
+.card {
+  border-radius: 16px !important;
+  border: 1px solid var(--pe-border) !important;
+  box-shadow: 0 4px 14px rgba(17, 24, 39, .06) !important;
+}
+.card:hover { transform: none !important; box-shadow: 0 8px 22px rgba(17, 24, 39, .10) !important; }
+.card-body { padding: 18px 20px; }
+.card .card-title, .card h4, .card h5 { font-weight: 700 !important; }
+
+/* ---------- Titres ---------- */
+h5 { font-size: 1.3rem !important; letter-spacing: -0.01em !important; }
+h4 { font-size: 1.5rem !important; }
+
+/* ---------- Formulaires ---------- */
+input[type="text"], input[type="number"], input[type="search"], textarea, .form-control {
+  font-size: 1rem !important;
+  min-height: 40px;
+  border: 1px solid #CBD5E1 !important;
+}
+input[type="text"]:focus, input[type="number"]:focus, textarea:focus, .form-control:focus {
+  border-color: var(--pe-navy) !important;
+  box-shadow: 0 0 0 3px rgba(47, 75, 124, .15) !important;
+  outline: none;
+}
+button.dash-dropdown, .dash-dropdown button { font-size: 1rem !important; }
+input[type="radio"], input[type="checkbox"] { accent-color: var(--pe-navy); }
+.dash-options-list-option, .dash-radioitems-inline, .dash-checklist-inline { font-weight: 500; margin-right: 14px; }
+.rc-slider-track { background-color: var(--pe-teal) !important; }
+.rc-slider-handle { border-color: var(--pe-teal) !important; }
+.rc-slider-dot-active { border-color: var(--pe-teal) !important; }
+
+/* ---------- Tables AG Grid ---------- */
+.ag-theme-alpine, .ag-theme-balham, .ag-theme-quartz, [class*="ag-theme"] {
+  --ag-font-size: 14px;
+  --ag-header-background-color: var(--pe-navy-soft);
+  --ag-header-foreground-color: var(--pe-navy);
+  --ag-selected-row-background-color: #DCE6F5;
+  --ag-row-hover-color: #F1F5FB;
+  --ag-active-color: var(--pe-navy);
+  --ag-checkbox-checked-color: var(--pe-navy);
+  --ag-font-family: var(--pe-font);
+}
+.ag-header { background-color: var(--pe-navy-soft) !important; }
+.ag-header-cell-text { color: var(--pe-navy); font-weight: 700; font-size: 14px; }
+.ag-cell { font-size: 14px; }
+.ag-paging-panel { font-size: 14px; }
+
+/* ---------- Niveaux d'analyse (1 bleu marine / 2 vert / 3 violet) ---------- */
+.pe-level-title { font-size: 1rem !important; }
+.pe-level-subtitle { font-size: .95rem; }
+.pe-level-badge { width: 30px !important; height: 30px !important; font-size: .95rem !important; }
+.pe-level1 {
+  background: linear-gradient(180deg, #EBF0F8 0%, #F7F9FC 140px, #F7F9FC 100%) !important;
+  border-color: #D5DEEC !important;
+}
+.pe-level1::before { background: linear-gradient(180deg, var(--pe-navy), #8EA4C8) !important; }
+.pe-level1 > .pe-level-header .pe-level-badge { background: var(--pe-navy) !important; }
+.pe-level1 > .pe-level-header .pe-level-title { color: var(--pe-navy) !important; }
+.pe-level2 {
+  background: linear-gradient(180deg, #E5F3EE 0%, #F5FBF8 140px, #F5FBF8 100%) !important;
+  border-color: #CBE6DC !important;
+}
+.pe-level2::before { background: linear-gradient(180deg, var(--pe-teal), #8FD1BA) !important; }
+.pe-level2 > .pe-level-header .pe-level-badge { background: var(--pe-teal) !important; }
+.pe-level2 > .pe-level-header .pe-level-title { color: var(--pe-teal-dark) !important; }
+.pe-level3 {
+  background: linear-gradient(180deg, #EFECF7 0%, #FAF9FD 140px, #FAF9FD 100%) !important;
+  border-color: #DDD6EE !important;
+}
+.pe-level3::before { background: linear-gradient(180deg, var(--pe-purple), #BDB2DA) !important; }
+.pe-level3 > .pe-level-header .pe-level-badge { background: var(--pe-purple) !important; }
+.pe-level3 > .pe-level-header .pe-level-title { color: var(--pe-purple) !important; }
+
+/* ---------- Graphiques Plotly dans une carte blanche ---------- */
+.js-plotly-plot .plotly .modebar { border-radius: 8px; }
+
+/* ---------- Divers ---------- */
+.badge { font-size: .85rem; font-weight: 600; }
+.alert { font-size: 1rem; }
+hr { border-color: var(--pe-border); opacity: 1; }
+
+/* ---------- Petits textes fixés en ligne dans le Python (style={'fontSize': '12px'}...) ----------
+   Remontés à ~14,5 px pour la lisibilité. Les textes des graphiques Plotly (SVG) ne sont pas concernés. */
+div[style*="font-size: 11px"], span[style*="font-size: 11px"], p[style*="font-size: 11px"], small[style*="font-size: 11px"], label[style*="font-size: 11px"],
+div[style*="font-size: 12px"], span[style*="font-size: 12px"], p[style*="font-size: 12px"], small[style*="font-size: 12px"], label[style*="font-size: 12px"],
+div[style*="font-size: 13px"], span[style*="font-size: 13px"], p[style*="font-size: 13px"], small[style*="font-size: 13px"], label[style*="font-size: 13px"] {
+  font-size: 14.5px !important;
+}
+div[style*="font-size: 0.8em"], span[style*="font-size: 0.8em"], p[style*="font-size: 0.8em"],
+div[style*="font-size: 0.85em"], span[style*="font-size: 0.85em"], p[style*="font-size: 0.85em"],
+div[style*="font-size: 0.9em"], span[style*="font-size: 0.9em"], p[style*="font-size: 0.9em"] {
+  font-size: .95em !important;
+}
+
+/* ---------- Bandeau de titre des pages Browse / Import (_page_header dans panexplorer2.py) ---------- */
+.pe-page-header {
+  position: relative;
+  overflow: hidden;
+  margin: 4px 0 26px;
+  padding: 30px 36px;
+  border-radius: 18px;
+  color: #fff;
+  background:
+    radial-gradient(circle at 92% 0%, rgba(46, 139, 111, .55) 0, transparent 45%),
+    linear-gradient(135deg, var(--pe-navy-dark) 0%, var(--pe-navy) 60%, #34607F 100%);
+  box-shadow: 0 10px 28px rgba(31, 53, 88, .18);
+}
+.pe-page-header h1.pe-page-header-title {
+  color: #fff !important;
+  font-size: 2rem !important;
+  font-weight: 800 !important;
+  letter-spacing: -0.02em;
+  margin: 0 0 6px;
+}
+.pe-page-header-text {
+  margin: 0;
+  max-width: 900px;
+  font-size: 1.1rem !important;
+  color: rgba(255, 255, 255, .85);
+}
+
+/* ---------- Page Import genomes : formulaire dans une carte blanche ---------- */
+#page-submission-content {
+  max-width: 1100px;
+  background: #fff;
+  border: 1px solid var(--pe-border);
+  border-radius: 18px;
+  box-shadow: 0 4px 14px rgba(17, 24, 39, .06);
+  padding: 8px 32px 28px;
+}
+#page-submission-content h5 {
+  color: var(--pe-navy) !important;
+  font-size: 1.2rem !important;
+  margin: 18px 0 8px !important;
+}
+#page-submission-content input[type="email"] {
+  font-size: 1rem !important;
+  min-height: 42px;
+  padding: 6px 12px;
+  border: 1px solid #CBD5E1 !important;
+  border-radius: 8px !important;
+}
+#page-submission-content label { font-weight: 500; color: var(--pe-text-muted); }
+
+/* ---------- Page Browse : sélection du projet ---------- */
+#projets { font-size: 1.05rem !important; }
