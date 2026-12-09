@@ -33,6 +33,7 @@ The function can be used with different types of PAV matrices:
     - etc.
 """
 
+import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 
@@ -47,6 +48,198 @@ from Bio.Phylo.TreeConstruction import (
     DistanceTreeConstructor
 )
 
+# ==========================================================
+# Hierarchical clustering identical to R's hclust()
+# (port of R's src/library/stats/src/hclust.f: HCLUST + HCASS2)
+# Used to reproduce the genome tree / genome order of the
+# PanExplorer workflow (R/heatmap.R: dist(method="manhattan")
+# + hclust(method="ward.D") on the 0/1 accessory PAV matrix).
+# ==========================================================
+
+R_HCLUST_METHODS = ("ward.D", "single", "complete", "average", "mcquitty", "ward.D2")
+
+
+def r_hclust(condensed, n, method="ward.D"):
+    """Same agglomeration (same tie-breaking) as R's hclust(d, method).
+    condensed: condensed distance vector (scipy pdist order = R dist order).
+    Returns (merge, height, order) with R conventions:
+      merge: list of (a, b), negative = singleton (1-based), positive = earlier merge (1-based)
+      height: list of heights
+      order: list of 0-based leaf indices (R's hc$order - 1)"""
+    if method not in R_HCLUST_METHODS:
+        raise ValueError("Unsupported hclust method: " + str(method))
+    INF = 1.0e300
+    diss = [float(x) for x in condensed]
+    if method == "ward.D2":
+        diss = [x * x for x in diss]
+    is_ward = method in ("ward.D", "ward.D2")
+
+    def ioffst(i, j):       # 0-based, i < j
+        return n * i - (i * (i + 1)) // 2 + (j - i - 1)
+
+    membr = [1.0] * n
+    flag = [True] * n
+    nn = [0] * n
+    disnn = [INF] * n
+    for i in range(n - 1):
+        dmin, jm = INF, i + 1
+        for j in range(i + 1, n):
+            d = diss[ioffst(i, j)]
+            if dmin > d:
+                dmin, jm = d, j
+        nn[i], disnn[i] = jm, dmin
+
+    ia, ib, crit = [], [], []
+    ncl = n
+    while ncl > 1:
+        dmin, im, jm = INF, 0, 0
+        for i in range(n - 1):
+            if flag[i] and disnn[i] < dmin:
+                dmin, im, jm = disnn[i], i, nn[i]
+        ncl -= 1
+        i2, j2 = min(im, jm), max(im, jm)
+        ia.append(i2)
+        ib.append(j2)
+        crit.append(dmin ** 0.5 if method == "ward.D2" else dmin)
+        flag[j2] = False
+
+        dmin, jj = INF, 0
+        xx = diss[ioffst(i2, j2)]
+        for k in range(n):
+            if flag[k] and k != i2:
+                ind1 = ioffst(i2, k) if i2 < k else ioffst(k, i2)
+                ind2 = ioffst(j2, k) if j2 < k else ioffst(k, j2)
+                d1, d2 = diss[ind1], diss[ind2]
+                if is_ward:
+                    v = ((membr[i2] + membr[k]) * d1 + (membr[j2] + membr[k]) * d2 - membr[k] * xx) \
+                        / (membr[i2] + membr[j2] + membr[k])
+                elif method == "single":
+                    v = min(d1, d2)
+                elif method == "complete":
+                    v = max(d1, d2)
+                elif method == "average":
+                    v = (membr[i2] * d1 + membr[j2] * d2) / (membr[i2] + membr[j2])
+                else:  # mcquitty
+                    v = 0.5 * d1 + 0.5 * d2
+                diss[ind1] = v
+                if i2 < k:
+                    if v < dmin:
+                        dmin, jj = v, k
+                elif v < disnn[k]:
+                    disnn[k], nn[k] = v, i2
+        membr[i2] += membr[j2]
+        disnn[i2], nn[i2] = dmin, jj
+
+        for i in range(n - 1):
+            if flag[i] and (nn[i] == i2 or nn[i] == j2):
+                dmin2, jj2 = INF, 0
+                for j in range(i + 1, n):
+                    if flag[j]:
+                        d = diss[ioffst(i, j)]
+                        if d < dmin2:
+                            dmin2, jj2 = d, j
+                nn[i], disnn[i] = jj2, dmin2
+
+    # HCASS2: R's merge matrix and order
+    m = n - 1
+    a = [x + 1 for x in ia]
+    b = [x + 1 for x in ib]
+    iia, iib = list(a), list(b)
+    for i in range(m - 1):
+        k = min(a[i], b[i])
+        for j in range(i + 1, m):
+            if a[j] == k:
+                iia[j] = -(i + 1)
+            if b[j] == k:
+                iib[j] = -(i + 1)
+    iia = [-x for x in iia]
+    iib = [-x for x in iib]
+    for i in range(m):
+        if iia[i] > 0 and iib[i] < 0:
+            iia[i], iib[i] = iib[i], iia[i]
+        if iia[i] > 0 and iib[i] > 0:
+            iia[i], iib[i] = min(iia[i], iib[i]), max(iia[i], iib[i])
+    merge = list(zip(iia, iib))
+    order = [iia[m - 1], iib[m - 1]]
+    for i in range(m - 1, 0, -1):          # merges m-1 .. 1 (1-based)
+        j = order.index(i)
+        order[j:j + 1] = [iia[i - 1], iib[i - 1]]
+    order = [-x - 1 for x in order]
+    return merge, crit, order
+
+
+def r_merge_rotate(merge, order_rank):
+    """Swaps the two children of each merge so that the child holding the genome with the smallest
+    rank in order_rank (list: leaf index -> rank) comes first. When the tree is the one computed by R,
+    this gives back exactly the genome order of the workflow matrix (each subtree is a contiguous
+    block of that order). Returns a new merge list."""
+    best = {}
+    new_merge = []
+    for i, (x, y) in enumerate(merge):
+        rx = order_rank[-x - 1] if x < 0 else best[x]
+        ry = order_rank[-y - 1] if y < 0 else best[y]
+        if ry < rx:
+            x, y, rx, ry = y, x, ry, rx
+        new_merge.append((x, y))
+        best[i + 1] = rx
+    return new_merge
+
+
+def r_merge_leaf_order(merge):
+    """0-based leaf order of a merge list (children visited first, then second)."""
+    def leaves(node):
+        out, stack = [], [node]
+        while stack:
+            v = stack.pop()
+            if v < 0:
+                out.append(-v - 1)
+            else:
+                x, y = merge[v - 1]
+                stack.append(y)
+                stack.append(x)
+        return out
+    return leaves(len(merge))
+
+
+def r_merge_to_linkage(merge, height, n):
+    """scipy linkage matrix (for fcluster / dendrogram) from an R merge list."""
+    import numpy as np
+    Z = np.zeros((n - 1, 4))
+    size = {}
+    for i, (x, y) in enumerate(merge):
+        ids, cnt = [], 0
+        for v in (x, y):
+            if v < 0:
+                ids.append(-v - 1)
+                cnt += 1
+            else:
+                ids.append(n + v - 1)
+                cnt += size[v]
+        size[i + 1] = cnt
+        Z[i] = [ids[0], ids[1], height[i], cnt]
+    return Z
+
+
+def r_merge_to_newick(merge, height, labels):
+    """Newick string identical to ape::write.tree(ape::as.phylo(hc)): branch lengths = height / 2,
+    children written in merge order."""
+    def fmt(v):
+        s = ("%.10g" % v)
+        return s
+
+    def node(v, parent_h):
+        if v < 0:
+            return str(labels[-v - 1]) + ":" + fmt((parent_h) / 2.0)
+        x, y = merge[v - 1]
+        h = height[v - 1]
+        return "(" + node(x, h) + "," + node(y, h) + "):" + fmt((parent_h - h) / 2.0)
+
+    root = len(merge)
+    x, y = merge[root - 1]
+    h = height[root - 1]
+    return "(" + node(x, h) + "," + node(y, h) + ");"
+
+
 
 def analyze_pav_matrix(
     input_file,
@@ -59,7 +252,10 @@ def analyze_pav_matrix(
     cluster_distance_threshold=0.3,
     clustering_method="average",
     criterion="distance",
-    metric="jaccard"
+    metric="jaccard",
+    r_hclust_method=None,
+    tree_metric="cityblock",
+    relative_threshold=False
 ):
     """
     Analyze a binary presence/absence matrix.
@@ -116,6 +312,21 @@ def analyze_pav_matrix(
     criterion : str, default="distance"
 
         Other possible criterion include: maxclust
+
+    r_hclust_method : str, optional
+        If set (e.g. "ward.D"), the tree and the clusters are computed exactly as R's
+        hclust(dist(matrix, tree_metric), method=r_hclust_method) (same as the PanExplorer
+        workflow, R/heatmap.R: Manhattan distance + "ward.D" on the 0/1 matrix), and the leaves
+        are written in the order of the rows of the input matrix whenever the tree allows it
+        (= order of the genomes in the workflow matrix). The distance matrix and the PCoA
+        stay based on `metric`.
+
+    tree_metric : str, default="cityblock"
+        scipy metric used for the tree when r_hclust_method is set ("cityblock" = Manhattan).
+
+    relative_threshold : bool, default=False
+        With criterion="distance", cluster_distance_threshold is a fraction (0-1) of the
+        height of the tree instead of an absolute height.
 
     Returns
     -------
@@ -203,30 +414,49 @@ def analyze_pav_matrix(
 
 
     # ==========================================================
-    # 3. Calculate Jaccard distances
+    # 3. Calculate distances
     # ==========================================================
 
-    print("Calculating Jaccard distances...")
+    # With r_hclust_method, ONE distance (tree_metric) is computed and shared by the tree,
+    # the clusters and the ordination. On a 0/1 matrix, sqrt(Manhattan) is the Euclidean
+    # distance: the ordination is then exactly a PCA of the presence/absence matrix.
+    ordination = "PCoA"
+    if r_hclust_method:
+        print(f"Calculating {tree_metric} distances...")
+        X_tree = (df.apply(pd.to_numeric, errors="coerce").fillna(0) > 0).astype(int) \
+            if metric == "jaccard" else X.fillna(0)
+        tree_condensed = pdist(X_tree.values, metric=tree_metric)
+        jaccard_condensed = tree_condensed
+        jaccard_square = squareform(tree_condensed)
+        distance_df = pd.DataFrame(jaccard_square, index=df.index, columns=df.index)
+        if metric == "jaccard" and tree_metric == "cityblock":
+            ordination = "PCA"
+            ordination_df = pd.DataFrame(np.sqrt(jaccard_square), index=df.index, columns=df.index)
+        else:
+            ordination_df = distance_df
+    else:
+        print("Calculating Jaccard distances...")
 
-    # Jaccard distance is appropriate for PAV data because
-    # shared absences (0/0) are ignored.
-    #
-    # pdist returns a condensed distance matrix.
-    jaccard_condensed = pdist(
-        X,
-        metric=metric
-    )
+        # Jaccard distance is appropriate for PAV data because
+        # shared absences (0/0) are ignored.
+        #
+        # pdist returns a condensed distance matrix.
+        jaccard_condensed = pdist(
+            X,
+            metric=metric
+        )
 
-    # Convert the condensed matrix into a square matrix.
-    jaccard_square = squareform(
-        jaccard_condensed
-    )
+        # Convert the condensed matrix into a square matrix.
+        jaccard_square = squareform(
+            jaccard_condensed
+        )
 
-    distance_df = pd.DataFrame(
-        jaccard_square,
-        index=df.index,
-        columns=df.index
-    )
+        distance_df = pd.DataFrame(
+            jaccard_square,
+            index=df.index,
+            columns=df.index
+        )
+        ordination_df = distance_df
 
     # Save the distance matrix.
     distance_df.to_csv(
@@ -235,7 +465,7 @@ def analyze_pav_matrix(
     )
 
     print(
-        f"Jaccard distance matrix written to: "
+        f"Distance matrix written to: "
         f"{distance_output}"
     )
 
@@ -249,11 +479,23 @@ def analyze_pav_matrix(
         f"({clustering_method})..."
     )
 
-    # Average linkage corresponds to UPGMA.
-    linkage_matrix = linkage(
-        jaccard_condensed,
-        method=clustering_method
-    )
+    r_tree = None
+    if r_hclust_method:
+        # same procedure as the PanExplorer workflow (R hclust)
+        r_merge, r_height, _ = r_hclust(tree_condensed, df.shape[0], method=r_hclust_method)
+        # leaves in the order of the matrix rows (the workflow order) when the tree allows it
+        r_merge = r_merge_rotate(r_merge, list(range(df.shape[0])))
+        linkage_matrix = r_merge_to_linkage(r_merge, r_height, df.shape[0])
+        r_tree = (r_merge, r_height)
+    else:
+        # Average linkage corresponds to UPGMA.
+        linkage_matrix = linkage(
+            jaccard_condensed,
+            method=clustering_method
+        )
+
+    if criterion == "distance" and relative_threshold and len(linkage_matrix):
+        cluster_distance_threshold = float(cluster_distance_threshold) * float(linkage_matrix[:, 2].max())
 
 
     # ==========================================================
@@ -271,6 +513,13 @@ def analyze_pav_matrix(
         t=cluster_distance_threshold,
         criterion=criterion
     )
+
+    if r_tree is not None:
+        # number the clusters in the order of the genomes in the matrix (cluster 1 = first genomes)
+        renum = {}
+        for c in clusters:
+            renum.setdefault(c, len(renum) + 1)
+        clusters = [renum[c] for c in clusters]
 
     cluster_df = pd.DataFrame({
         "strain": df.index,
@@ -320,12 +569,13 @@ def analyze_pav_matrix(
         plt.xlabel("Strains")
 
         plt.ylabel(
-            "Jaccard distance"
+            "Height (" + str(r_hclust_method) + ", " + str(tree_metric) + " distance)"
+            if r_tree else "Jaccard distance"
         )
 
         plt.title(
-            "Hierarchical clustering based on "
-            "Jaccard distance"
+            "Hierarchical clustering (" + str(r_hclust_method) + ", " + str(tree_metric) + " distance)"
+            if r_tree else "Hierarchical clustering based on Jaccard distance"
         )
 
         plt.tight_layout()
@@ -354,7 +604,7 @@ def analyze_pav_matrix(
     # This is different from PCA, which would operate directly
     # on the original feature matrix.
     pcoa_result = pcoa(
-        distance_df
+        ordination_df
     )
 
     # Extract the first two PCoA axes.
@@ -466,7 +716,8 @@ def analyze_pav_matrix(
         )
 
         plt.title(
-            "PCoA based on Jaccard distance"
+            "PCA of the presence/absence matrix" if ordination == "PCA"
+            else "PCoA based on " + ("Jaccard" if metric == "jaccard" else str(metric)) + " distance"
         )
 
         plt.legend(
@@ -496,45 +747,35 @@ def analyze_pav_matrix(
 
     names = list(df.index)
 
-    # Biopython requires a lower-triangular distance matrix.
-    lower_triangle = []
+    if r_tree:
+        # same tree as R (ape::write.tree(as.phylo(hclust(...))))
+        from io import StringIO
+        newick_string = r_merge_to_newick(r_tree[0], r_tree[1], [str(x) for x in names])
+        with open(newick_output, "w") as fh:
+            fh.write(newick_string + "\n")
+        tree = Phylo.read(StringIO(newick_string), "newick")
+    else:
+        # Biopython requires a lower-triangular distance matrix.
+        lower_triangle = [[float(jaccard_square[i, j]) for j in range(i + 1)] for i in range(len(names))]
+        biopython_distance = DistanceMatrix(names=names, matrix=lower_triangle)
 
-    for i in range(len(names)):
+        # Build the UPGMA tree.
+        constructor = DistanceTreeConstructor()
 
-        row = []
-
-        for j in range(i + 1):
-
-            row.append(
-                float(
-                    jaccard_square[i, j]
-                )
-            )
-
-        lower_triangle.append(row)
-
-    biopython_distance = DistanceMatrix(
-        names=names,
-        matrix=lower_triangle
-    )
-
-    # Build the UPGMA tree.
-    constructor = DistanceTreeConstructor()
-
-    tree = constructor.upgma(
-        biopython_distance
-    )
+        tree = constructor.upgma(
+            biopython_distance
+        )
 
 
-    # ==========================================================
-    # 11. Export Newick tree
-    # ==========================================================
+        # ==========================================================
+        # 11. Export Newick tree
+        # ==========================================================
 
-    Phylo.write(
-        tree,
-        newick_output,
-        "newick"
-    )
+        Phylo.write(
+            tree,
+            newick_output,
+            "newick"
+        )
 
     print(
         f"Newick tree written to: "
@@ -552,5 +793,6 @@ def analyze_pav_matrix(
         "clusters": cluster_df,
         "pcoa": pcoa_coordinates,
         "linkage": linkage_matrix,
+        "ordination": ordination,
         "tree": tree
     }

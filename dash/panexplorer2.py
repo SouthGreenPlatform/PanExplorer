@@ -92,6 +92,18 @@ from countryinfo import CountryInfo
 
 from draw_haplotype_network import plot_haplotype_network
 from clustering_PAV import analyze_pav_matrix
+from clustering_PAV import r_hclust, r_merge_rotate, r_merge_leaf_order
+
+# Genome tree of the gene PAV: same method as the PanExplorer workflow (R/heatmap.R,
+# dist(method="manhattan") + hclust(method="ward.D")), so that the tree follows the order of the
+# genomes in the matrix (1.Orthologs_Cluster.txt)
+GENES_TREE_HCLUST_METHOD = "ward.D"
+GENES_TREE_METRIC = "cityblock"
+# One distance for the tree, the clusters and the ordination: on a 0/1 matrix, sqrt(Manhattan) is the
+# Euclidean distance, so the ordination is exactly a PCA of the presence/absence matrix
+GENES_ORDINATION_TITLE = "PCA of the gene presence/absence matrix"
+SEGMENTS_ORDINATION_TITLE = "PCA of the segment presence/absence matrix"
+PCA_AXIS_LABELS = {"PCoA1": "PC1", "PCoA2": "PC2"}
 
 
 # Configure logging
@@ -1997,7 +2009,7 @@ html.Div(id='genes-clustering-results', style={'display': 'none', 'paddingLeft':
                                         dcc.Dropdown(
                                             id="clustering-method",
                                             options=[
-                                                {"label": "Jaccard distance threshold", "value": "distance"},
+                                                {"label": "Tree height threshold", "value": "distance"},
                                                 {"label": "Number of clusters", "value": "maxclust"},
                                             ],
                                             value="maxclust",
@@ -2591,7 +2603,7 @@ html.Div(id='segments-clustering-results', style={'display': 'none', 'paddingLef
                                         dcc.Dropdown(
                                             id="clustering-method-segments",
                                             options=[
-                                                {"label": "Jaccard distance threshold", "value": "distance"},
+                                                {"label": "Tree height threshold", "value": "distance"},
                                                 {"label": "Number of clusters", "value": "maxclust"},
                                             ],
                                             value="maxclust",
@@ -3203,7 +3215,7 @@ html.Div(id='segments-clustering-results', style={'display': 'none', 'paddingLef
                                  ]), 
                             
                         # ── Hierarchical clustering of genomes based on the segment PAV ──────────
-                        # Same procedure as for the gene PAV (Jaccard distance, UPGMA, PCoA, tree)
+                        # Same procedure as for the gene PAV (Manhattan + hclust "ward.D" tree, PCA)
                         
                         ]),
                         ]), 
@@ -3554,7 +3566,7 @@ html.Div(id='snps-snmf-results', style={'display': 'none', 'paddingLeft': '15px'
                             dbc.Row([
                                 dbc.Col([dbc.Label("Hierarchical Clustering method", className="fw-bold"),
                                          dcc.Dropdown(id="clustering-method-repeats",
-                                                      options=[{"label": "Distance threshold", "value": "distance"},
+                                                      options=[{"label": "Tree height threshold", "value": "distance"},
                                                                {"label": "Number of clusters", "value": "maxclust"}],
                                                       value="maxclust", clearable=False)], width=3),
                                 dbc.Col([dbc.Label("Number of clusters", id="clustering-parameter-label-repeats", className="fw-bold"),
@@ -6895,7 +6907,7 @@ def trigger_heavy_update(reference,ordering,colorizing,colorizing_labels,proj_ti
     #pcoa,table_clustering_assignation = update_clustering(2,"distance",0.3,session,"HierarchicalClustering")
     # Hierarchical clustering is now computed on demand (button under the gene tables).
     # Remove results of a previous run so that they are not displayed for this new selection.
-    for _ext in (".clusters.tsv", ".pav_jaccard_tree.nwk", ".pcoa_coordinates.tsv", ".jaccard_distance.tsv"):
+    for _ext in (".clusters.tsv", ".pav_jaccard_tree.nwk", ".pcoa_coordinates.tsv", ".genome_distance.tsv", ".jaccard_distance.tsv"):
         _f = tmp_dir + "/" + str(session) + _ext
         if os.path.exists(_f):
             os.remove(_f)
@@ -7213,7 +7225,8 @@ def trigger_heavy_update(reference,ordering,colorizing,colorizing_labels,proj_ti
                           hover_name="strain", 
                           hover_data=["HierarchicalClustering"],
                           color="Clusters",
-                          title="PCoA based on Jaccard distance", 
+                          labels=PCA_AXIS_LABELS,
+                          title=GENES_ORDINATION_TITLE, 
                           category_orders={
                                 "Clusters": [str(x) for x in categories]
                             },
@@ -8436,8 +8449,8 @@ def _pav_search_clusters_cached(directory, session, search_type, terms_text, reg
 
 
 def _pav_recluster_subset(df_pav, samples, cluster_names, max_clusters=5000):
-    """Hierarchical clustering (average linkage, Hamming distance on presence/absence) of the
-    filtered clusters (columns of the heatmap) and of the genomes (rows), restricted to the subset.
+    """Hierarchical clustering of the filtered clusters (average linkage, Hamming distance on
+    presence/absence) and of the genomes (Manhattan + ward.D, as the workflow), restricted to the subset.
     Returns (df_pav reordered, samples reordered, cluster_names reordered, message)."""
     from scipy.cluster.hierarchy import linkage, leaves_list
     msg = ""
@@ -8449,7 +8462,11 @@ def _pav_recluster_subset(df_pav, samples, cluster_names, max_clusters=5000):
         msg = f"Clusters not re-clustered (more than {max_clusters}); genomes re-clustered only."
     col_order = list(range(binary.shape[1]))
     if binary.shape[1] > 2:
-        col_order = leaves_list(linkage(binary.T, method='average', metric='hamming')).tolist()
+        # genomes: same method as the workflow (Manhattan + ward.D), ties kept in the matrix order
+        from scipy.spatial.distance import pdist
+        _merge, _h, _ = r_hclust(pdist(binary.T, metric=GENES_TREE_METRIC), binary.shape[1],
+                                 method=GENES_TREE_HCLUST_METHOD)
+        col_order = r_merge_leaf_order(r_merge_rotate(_merge, list(range(binary.shape[1]))))
     samples = [samples[i] for i in col_order]
     df_pav = df_pav.iloc[row_order][samples]
     cluster_names = [cluster_names[i] for i in row_order]
@@ -10636,18 +10653,22 @@ def _update_clustering_impl(n_run, n_recalc, v1, r1, method, parameter, session,
 
     prefix = tmp_dir + "/" + str(session)
     try:
-        analyze_pav_matrix(input_file=filtered_file, distance_output=prefix + ".jaccard_distance.tsv",
+        analyze_pav_matrix(input_file=filtered_file, distance_output=prefix + ".genome_distance.tsv",
                            cluster_output=prefix + ".clusters.tsv", pcoa_output=prefix + ".pcoa_coordinates.tsv",
                            newick_output=prefix + ".pav_jaccard_tree.nwk", pcoa_plot=prefix + ".pcoa.pdf",
                            dendrogram_plot=prefix + ".dendrogram.pdf", cluster_distance_threshold=parameter,
-                           clustering_method="average", criterion=method)
+                           clustering_method="average", criterion=method,
+                           # same method as the PanExplorer workflow (R/heatmap.R): Manhattan distance +
+                           # hclust "ward.D"; leaves in the order of the genomes of the PAV matrix
+                           r_hclust_method=GENES_TREE_HCLUST_METHOD, tree_metric=GENES_TREE_METRIC,
+                           relative_threshold=True)
     except Exception as e:
         return message_figure("Clustering failed"), [], "", shown, f"Clustering failed: {e}", ""
 
     df_clustering_assignation = pd.read_csv(prefix + ".clusters.tsv", sep="\t")
     table_clustering_assignation = df_clustering_assignation.to_dict('records')
 
-    pcoa = build_colored_pcoa(prefix + ".pcoa_coordinates.tsv", session, colorizing_tree, "PCoA based on Jaccard distance")
+    pcoa = build_colored_pcoa(prefix + ".pcoa_coordinates.tsv", session, colorizing_tree, GENES_ORDINATION_TITLE)
 
     colorizing_tree = colorizing_tree or "HierarchicalClustering"
     with open(prefix + ".pav_jaccard_tree.nwk") as fp:
@@ -10659,8 +10680,8 @@ def _update_clustering_impl(n_run, n_recalc, v1, r1, method, parameter, session,
     html_file = "assets/tree." + str(session) + "." + colorizing_tree + ".html"
     generate_tree_html(newick, df_metadata_selected2, colorizing_tree, html_file)
 
-    header = (f"Hierarchical clustering computed on {sub.shape[1]} genes ({label}) "
-              f"x {sub.shape[0]} genomes")
+    header = (f"Hierarchical clustering (Manhattan distance, Ward \"{GENES_TREE_HCLUST_METHOD}\", as in the "
+              f"PanExplorer workflow) computed on {sub.shape[1]} genes ({label}) x {sub.shape[0]} genomes")
     return pcoa, table_clustering_assignation, html_file + "?t=" + str(int(time_module.time() * 1000)), shown, header, ""
 
 
@@ -10686,7 +10707,7 @@ def update_clustering_parameter(method):
             0,
             1,
             0.01,
-            "Distance threshold used to define clusters.",
+            "Height at which the tree is cut, as a fraction of the tree height (0-1).",
         )
 
     else:
@@ -11561,7 +11582,7 @@ submit_genomes.register_callbacks(app)
 
 #############################################################################################
 # Hierarchical clustering of genomes based on the PAV matrix of segments (pangenome graph)
-# Same procedure as for the gene PAV: Jaccard distance, UPGMA clustering, PCoA, Newick tree
+# Same procedure as for the gene PAV: Manhattan + hclust "ward.D" tree and clusters, PCA, Newick tree
 #############################################################################################
 
 def strain_color_values(strains, session, color_by):
@@ -11592,6 +11613,7 @@ def build_colored_pcoa(pcoa_file, session, color_by, title):
         df_pcoa[col] = ["Unknown" if is_missing_category(v) else str(v) for v in raw]
     fig = px.scatter(df_pcoa, x='PCoA1', y='PCoA2', color=col, hover_name="strain",
                      hover_data=["HierarchicalClustering"], title=title,
+                     labels=PCA_AXIS_LABELS if str(title).startswith("PCA") else None,
                      category_orders={col: sorted(df_pcoa[col].unique(), key=natural_key)},
                      color_discrete_map=cmap)
     fig.update_traces(marker=dict(size=12))
@@ -11643,7 +11665,7 @@ def build_segments_tree_html(session, reference, colorizing_tree):
 
 def build_segments_pcoa_figure(session, reference, color_by=None):
     return build_colored_pcoa(segments_clustering_prefix(session, reference) + ".pcoa_coordinates.tsv", session, color_by,
-                              "PCoA based on Jaccard distance (segments PAV)")
+                              SEGMENTS_ORDINATION_TITLE)
 
 
 def _old_build_segments_pcoa_figure(session, reference):
@@ -11657,7 +11679,8 @@ def _old_build_segments_pcoa_figure(session, reference):
                           color="Clusters",
                           hover_name="strain",
                           hover_data=["HierarchicalClustering"],
-                          title="PCoA based on Jaccard distance (segments PAV)",
+                          labels=PCA_AXIS_LABELS,
+                          title=SEGMENTS_ORDINATION_TITLE,
                           category_orders={"Clusters": [str(x) for x in categories]},
                           color_discrete_map=category_color_map(df_pcoa["Clusters"]),
                           )
@@ -11731,7 +11754,7 @@ def _update_clustering_segments_impl(n_run, n_recalc, v1, r1, method, parameter,
     try:
         analyze_pav_matrix(
             input_file=matrix01_file,
-            distance_output=prefix + ".jaccard_distance.tsv",
+            distance_output=prefix + ".genome_distance.tsv",
             cluster_output=prefix + ".clusters.tsv",
             pcoa_output=prefix + ".pcoa_coordinates.tsv",
             newick_output=prefix + ".pav_jaccard_tree.nwk",
@@ -11739,7 +11762,11 @@ def _update_clustering_segments_impl(n_run, n_recalc, v1, r1, method, parameter,
             dendrogram_plot=prefix + ".dendrogram.pdf",
             cluster_distance_threshold=parameter,
             clustering_method="average",
-            criterion=method
+            criterion=method,
+            # same method as for the genes (and the PanExplorer workflow): Manhattan + hclust "ward.D"
+            r_hclust_method=GENES_TREE_HCLUST_METHOD,
+            tree_metric=GENES_TREE_METRIC,
+            relative_threshold=True
         )
     except Exception as e:
         return message_figure("Clustering failed"), [], "", dash.no_update, shown, f"Clustering failed: {e}", ""
@@ -11759,8 +11786,8 @@ def _update_clustering_segments_impl(n_run, n_recalc, v1, r1, method, parameter,
         print("Could not read metadata for segments tree:", e)
 
     tree_src = build_segments_tree_html(session, reference, colorizing_tree or "HierarchicalClustering")
-    header = (f"Hierarchical clustering computed on {matrix01_segments.shape[1]} segments ({label}) "
-              f"x {matrix01_segments.shape[0]} genomes")
+    header = (f"Hierarchical clustering (Manhattan distance, Ward \"{GENES_TREE_HCLUST_METHOD}\", as for the genes) "
+              f"computed on {matrix01_segments.shape[1]} segments ({label}) x {matrix01_segments.shape[0]} genomes")
     return pcoa_fig, table_clustering_assignation, tree_src, options, shown, header, ""
 
 
@@ -14110,7 +14137,7 @@ def recolor_pcoa_genes(color_by, session):
     f = tmp_dir + "/" + str(session) + ".pcoa_coordinates.tsv"
     if not session or not os.path.exists(f):
         raise PreventUpdate
-    return build_colored_pcoa(f, session, color_by, "PCoA based on Jaccard distance")
+    return build_colored_pcoa(f, session, color_by, GENES_ORDINATION_TITLE)
 
 
 @app.callback(
@@ -14349,9 +14376,7 @@ def repeats_matrix(session, selected_loci):
 )
 def update_clustering_parameter_repeats(method, metric):
     if method == "distance":
-        if metric == "cityblock":
-            return "Threshold", "number", 2, 0, None, 1, "Distance threshold (sum of differences in number of repeats)."
-        return "Threshold", "number", 0.20, 0, 1, 0.01, "Distance threshold (proportion of loci that differ)."
+        return "Threshold", "number", 0.20, 0, 1, 0.01, "Height at which the tree is cut, as a fraction of the tree height (0-1)."
     return "Number of clusters", "number", 2, 2, None, 1, "Number of clusters to generate."
 
 
@@ -14439,7 +14464,11 @@ def update_clustering_repeats(n_run, n_recalc, selected, v_rows, rows, method, p
                            cluster_output=prefix + ".clusters.tsv", pcoa_output=prefix + ".pcoa_coordinates.tsv",
                            newick_output=prefix + ".tree.nwk", pcoa_plot=None, dendrogram_plot=None,
                            cluster_distance_threshold=parameter, clustering_method="average",
-                           criterion=method, metric=metric or "hamming")
+                           criterion=method, metric=metric or "hamming",
+                           # same hierarchical method as for the genes and segments (hclust "ward.D"),
+                           # on the distance chosen by the user
+                           r_hclust_method=GENES_TREE_HCLUST_METHOD, tree_metric=metric or "hamming",
+                           relative_threshold=True)
     except Exception as e:
         return message_figure("Clustering failed"), [], "", no_update, shown, f"Clustering failed: {e}", ""
     rows = pd.read_csv(prefix + ".clusters.tsv", sep="\t")[["strain", "HierarchicalClustering"]].to_dict("records")
@@ -14448,7 +14477,8 @@ def update_clustering_repeats(n_run, n_recalc, selected, v_rows, rows, method, p
     tree_src = build_cluster_tree_html(prefix + ".tree.nwk", prefix + ".clusters.tsv", session,
                                        color_by or "HierarchicalClustering", "assets/tree_repeats." + str(session))
     options = ["HierarchicalClustering"] + [o for o in pav_haplotype_color_options(session) if o != "HierarchicalClustering"]
-    header = f"Hierarchical clustering ({dist_label}, UPGMA) computed on {m.shape[1]} VNTR loci x {m.shape[0]} genomes"
+    header = (f"Hierarchical clustering ({dist_label}, Ward \"{GENES_TREE_HCLUST_METHOD}\") computed on "
+              f"{m.shape[1]} VNTR loci x {m.shape[0]} genomes")
     return fig, rows, tree_src, options, shown, header, ""
 
 
