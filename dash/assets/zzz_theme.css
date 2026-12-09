@@ -24,6 +24,12 @@
   --pe-border:       #E2E8F0;
 }
 
+/* ---------- Éléments cachés par le Python (style={'display': 'none'}) ----------
+   Ce thème ne doit JAMAIS réafficher un élément caché par un callback (ex. onglets Segments /
+   Core-SNPs des projets PanACoTA / OrthoFinder, boutons de téléchargement masqués).
+   Ne pas mettre de "display: ... !important" ailleurs dans ce fichier. */
+[style*="display: none"], [style*="display:none"] { display: none !important; }
+
 /* ---------- Base : texte plus lisible ---------- */
 html, body { font-size: 16px !important; }
 body { color: var(--pe-text); line-height: 1.5; }
@@ -59,7 +65,7 @@ button, input[type="button"], input[type="submit"], input[type="reset"], .button
 
 /* Boutons secondaires (html.Button className="thin-button") */
 .thin-button {
-  display: inline-flex !important;
+  display: inline-flex;
   align-items: center;
   gap: 6px;
   height: auto !important;
@@ -114,7 +120,7 @@ button, input[type="button"], input[type="submit"], input[type="reset"], .button
 /* ---------- Onglets des marqueurs (Genes / Segments / SNPs / Repeats / ANI / Defense) ----------
    Barre "segmentée" : onglets en pastilles, l'onglet actif est plein (bleu marine). */
 .tab-container.marker-tabs, .marker-tabs {
-  display: flex !important;
+  display: flex;
   flex-wrap: wrap;
   gap: 8px !important;
   padding: 8px !important;
@@ -127,7 +133,7 @@ button, input[type="button"], input[type="submit"], input[type="reset"], .button
 .tab.marker-tab {
   flex: 1 1 auto;
   white-space: nowrap;
-  display: flex !important;
+  display: flex;
   align-items: center;
   justify-content: center;
   min-height: 48px;
