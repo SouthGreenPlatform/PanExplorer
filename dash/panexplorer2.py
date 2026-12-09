@@ -876,9 +876,9 @@ def main_layout():
                         html.Div(
                             dbc.Nav(
                                 [
-                                    dbc.NavItem(dbc.NavLink("Home", href="/", className="nav-item-box")),
-                                    dbc.NavItem(dbc.NavLink("Browse projects", href="/browse", className="nav-item-box")),
-                                    dbc.NavItem(dbc.NavLink("Import genomes", href="/submit_genomes", className="nav-item-box")),
+                                    dbc.NavItem(dbc.NavLink("Home", href="/", className="nav-item-box", active="exact")),
+                                    dbc.NavItem(dbc.NavLink("Browse projects", href="/browse", className="nav-item-box", active="exact")),
+                                    dbc.NavItem(dbc.NavLink("Import genomes", href="/submit_genomes", className="nav-item-box", active="exact")),
                                 ],
                                 navbar=True,
                             ),
@@ -1049,6 +1049,15 @@ def parse_url_search_params(search):
     return session_code, project
 
 
+def _page_header(title, subtitle):
+    """Bandeau de titre des pages Browse / Import (styles .pe-page-header dans assets/zzz_theme.css)."""
+    return html.Div(
+        [html.H1(title, className="pe-page-header-title"),
+         html.P(subtitle, className="pe-page-header-text")],
+        className="pe-page-header",
+    )
+
+
 # Un SEUL callback gere tout le routage (pathname + search ensemble).
 # Avoir deux callbacks separes (l'un sur pathname, l'autre sur search) cree
 # une course : changer de page modifie souvent les deux a la fois (ex:
@@ -1065,11 +1074,21 @@ def parse_url_search_params(search):
 def render_page(pathname, search):
 
     if pathname == "/submit_genomes":
-        return submit_genomes.layout, "pe-content-wide"
+        return html.Div([
+            _page_header("Import genomes",
+                         "Build a new pangenome: enter your email address, choose the type of genomes, "
+                         "then provide accessions or upload your files."),
+            submit_genomes.layout,
+        ]), "pe-content-wide"
 
     if pathname == "/browse":
         session_code, project = parse_url_search_params(search)
-        return build_browse_ui(session_code, project), "pe-content-wide"
+        return html.Div([
+            _page_header("Browse projects",
+                         "Choose a project, select the genomes and the reference, then click "
+                         "\u201cDisplay graphes\u201d to explore genes, segments, SNPs and repeats."),
+            build_browse_ui(session_code, project),
+        ]), "pe-content-wide"
 
     if pathname in (None, "", "/"):
         if search:
