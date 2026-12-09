@@ -1444,8 +1444,8 @@ def load_project_preview(proj_title):
                                 # chromosome of the reference genome (PAV matrix + circos), shown only if the
                                 # reference has several chromosomes
                                 html.Div(id='genes_circos_chromosome_container', style={'display': 'none'}, children=[
-                                    html.Label("Chromosome of the reference:"),
-                                    dcc.Dropdown(id='genes_circos_chromosome', clearable=False, style={"width": "200px"}),
+                                    html.Label("Chromosome of the reference:", style={"whiteSpace": "nowrap"}),
+                                    dcc.Dropdown(id='genes_circos_chromosome', clearable=False, style={"width": "260px"}),
                                 ]),                                
                                 html.Div([
                                     html.Label("Colorize PAV heatmap by:"),
@@ -4930,7 +4930,8 @@ app.clientside_callback(
                 else if (c.colId === "ClutserID" || c.colId === "Gene") { cluster = String(c.value || ""); }
             }
         } else if (id === "PAV_graph" && pav && pav.points && pav.points.length) {
-            cluster = String(pav.points[0].x);
+            const pt = pav.points[0];   // blocks of identical patterns: customdata = first cluster of the block
+            cluster = String(pt.customdata !== undefined && pt.customdata !== null ? pt.customdata : pt.x);
         } else if (id === "my-dashbio-default-circos" && circ) {
             cluster = String(circ.name || "");
         }
@@ -8637,9 +8638,24 @@ def heatmap_PAV_callback(proj_title,session,ordering,metadata_table,reference,co
                        chromosome=genes_chromosome or "all")
 
 
-# Gene PAV heatmap: above this number of gene clusters, adjacent columns (in the displayed order)
-# are grouped so that the figure stays light (e.g. 70,000 OrthoFinder clusters x 10 genomes).
+# Gene PAV heatmap: above PAV_HEATMAP_BLOCKS_MIN_CLUSTERS gene clusters (e.g. 70,000 OrthoFinder clusters
+# x 10 genomes), adjacent clusters sharing exactly the same presence/absence pattern are drawn as one
+# block (width = number of clusters): exact picture, much lighter figure. If there are still more than
+# PAV_HEATMAP_MAX_COLUMNS blocks, adjacent columns are grouped (approximation, _pav_bin_columns).
+PAV_HEATMAP_BLOCKS_MIN_CLUSTERS = 50000
 PAV_HEATMAP_MAX_COLUMNS = 10000
+
+
+def _pav_pattern_blocks(z):
+    """Starts of the runs of adjacent identical columns of z (list of rows, one per genome).
+    Returns (z of the blocks: one column per run, list of the start index of each run)."""
+    arr = np.nan_to_num(np.asarray(z, dtype=float), nan=0.0)
+    n = arr.shape[1] if arr.ndim == 2 else 0
+    if n == 0:
+        return z, []
+    changed = np.any(arr[:, 1:] != arr[:, :-1], axis=0)
+    starts = np.concatenate([[0], np.nonzero(changed)[0] + 1])
+    return arr[:, starts].tolist(), starts.tolist()
 
 
 def _pav_bin_columns(z, cluster_names, max_columns=PAV_HEATMAP_MAX_COLUMNS, continuous=False, keep_value=None):
@@ -8992,6 +9008,13 @@ def heatmap_PAV(proj_title,session,ordering,metadata_table,reference,colorizing_
     
     list_chromosomes = []
     merged_with_positions3 = []
+    if ordering != "Hierarchical clustering" and len(df2) > PAV_HEATMAP_BLOCKS_MIN_CLUSTERS:
+        # too many clusters: the matrix is drawn as blocks of identical adjacent patterns, which only
+        # makes sense in the hierarchical order (the option is also disabled in the dropdown)
+        ordering = "Hierarchical clustering"
+        search_status = (search_status + " " if search_status else "") + (
+            f"Ordering by physical position is not available above {PAV_HEATMAP_BLOCKS_MIN_CLUSTERS:,} gene clusters "
+            f"(here {len(df2):,}): hierarchical clustering used.")
     if ordering == "Hierarchical clustering":
         
         # remove sum and clutserID from the col
@@ -9029,16 +9052,27 @@ def heatmap_PAV(proj_title,session,ordering,metadata_table,reference,colorizing_
         y_labels.append(row[0])
         z.append(list(row[1:]))
 
-    # too many clusters for one column each (e.g. 70,000 OrthoFinder clusters): group adjacent columns
+    # too many clusters for one column each (e.g. 70,000 OrthoFinder clusters):
+    # 1) adjacent clusters with exactly the same pattern -> one block (exact), 2) if still too many, grouping
     nb_clusters_total = len(cluster_names)
     cluster_names_full = cluster_names
-    z, cluster_names, pav_bin_starts, pav_bin_size = _pav_bin_columns(
-        z, cluster_names,
-        continuous=colorizing in ("Level of presence", "Gene copy number"),
-        keep_value=1 if search_highlight else None)
-    if pav_bin_size > 1:
-        logger.warning("PAV heatmap: %d gene clusters grouped by %d (%d columns)",
-                       nb_clusters_total, pav_bin_size, len(cluster_names))
+    pav_blocks = None          # start index of each block of identical adjacent clusters
+    pav_bin_starts, pav_bin_size = None, 1
+    if nb_clusters_total > PAV_HEATMAP_BLOCKS_MIN_CLUSTERS:
+        z_blocks, block_starts = _pav_pattern_blocks(z)
+        if len(block_starts) <= PAV_HEATMAP_MAX_COLUMNS:
+            z, pav_blocks = z_blocks, block_starts
+            pav_bin_starts = block_starts
+            cluster_names = [cluster_names_full[i] for i in block_starts]
+            logger.warning("PAV heatmap: %d gene clusters drawn as %d blocks of identical patterns",
+                           nb_clusters_total, len(block_starts))
+        else:
+            z, cluster_names, pav_bin_starts, pav_bin_size = _pav_bin_columns(
+                z, cluster_names,
+                continuous=colorizing in ("Level of presence", "Gene copy number"),
+                keep_value=1 if search_highlight else None)
+            logger.warning("PAV heatmap: %d gene clusters (%d different adjacent patterns) grouped by %d (%d columns)",
+                           nb_clusters_total, len(block_starts), pav_bin_size, len(cluster_names))
 
 
     # colorscale = [
@@ -9063,8 +9097,8 @@ def heatmap_PAV(proj_title,session,ordering,metadata_table,reference,colorizing_
             # p-values in the order of the (filtered, possibly re-clustered) heatmap columns
             pval_by_id = dict(zip(_pav_cluster_ids(df_scoary_results['Gene']), df_scoary_results['log_pval']))
             pvalues_list = [pval_by_id.get(i) for i in _pav_cluster_ids(pd.Series(cluster_names_full)).tolist()]
-        if pav_bin_size > 1:
-            # grouped columns: best p-value (max -log10) of each group
+        if pav_bin_starts is not None:
+            # blocks / grouped columns: best p-value (max -log10) of each group
             pv = pd.to_numeric(pd.Series(pvalues_list[:nb_clusters_total]), errors='coerce').to_numpy()
             if len(pv) < nb_clusters_total:
                 pv = np.append(pv, [np.nan] * (nb_clusters_total - len(pv)))
@@ -9213,7 +9247,27 @@ def heatmap_PAV(proj_title,session,ordering,metadata_table,reference,colorizing_
     if chromosome_filter:
         title = fig.layout.title.text or "Presence/Absence Variation (PAV) matrix of genes"
         fig.update_layout(title_text=f"{title} — chromosome {chromosome} of the reference ({nb_clusters_total:,} clusters)")
-    if pav_bin_size > 1:
+    if pav_blocks is not None:
+        # x = positions of the clusters (block edges): width of a block = its number of clusters.
+        # customdata = first cluster of the block (opened by a click), text = description of the block.
+        edges = list(pav_blocks) + [nb_clusters_total]
+        sizes = [edges[i + 1] - edges[i] for i in range(len(pav_blocks))]
+        first = [str(cluster_names_full[a]) for a in pav_blocks]
+        desc = [(f"cluster {first[i]}" if sizes[i] == 1 else
+                 f"{sizes[i]:,} clusters with the same pattern ({first[i]} … {cluster_names_full[edges[i + 1] - 1]})")
+                for i in range(len(pav_blocks))]
+        nrows = len(z)
+        fig.update_traces(x=edges, customdata=[first] * nrows, text=[desc] * nrows,
+                          hovertemplate="%{y}<br>%{text}<extra></extra>", selector=dict(type="heatmap"))
+        if len(fig.data) > 1:   # Pan-GWAS p-values below the heatmap: one point at the centre of each block
+            fig.update_traces(x=[(edges[i] + edges[i + 1]) / 2 for i in range(len(pav_blocks))],
+                              customdata=first, text=desc, selector=dict(type="scatter"))
+        title = fig.layout.title.text or "Presence/Absence Variation (PAV) matrix of genes"
+        fig.update_layout(
+            title_text=f"{title}<br><sup>{nb_clusters_total:,} gene clusters drawn as {len(pav_blocks):,} blocks of adjacent "
+                       f"clusters sharing the same presence/absence pattern (block width = number of clusters).</sup>",
+            xaxis=dict(showticklabels=False))
+    elif pav_bin_size > 1:
         title = fig.layout.title.text or "Presence/Absence Variation (PAV) matrix of genes"
         fig.update_layout(
             title_text=f"{title}<br><sup>{nb_clusters_total:,} gene clusters: each column groups {pav_bin_size} adjacent clusters "
@@ -12058,19 +12112,52 @@ def show_segments_with_combination(click, session, reference):
     Output('genes_circos_mode', 'children'),
     Input('my-dashbio-default-circos', 'layout'),
     State('current_session', 'value'),
+    State('genes_circos_chromosome', 'value'),
     prevent_initial_call=True
 )
-def sync_genes_circos_chromosome(circos_layout, session):
+def sync_genes_circos_chromosome(circos_layout, session, current_value=None):
     state = _load_genes_circos_state(session) if session else {}
     if not state or not state.get("show"):
-        return [], None, {'display': 'none'}, ""
+        return [], (None if current_value is not None else no_update), {'display': 'none'}, ""
     options = [{"label": "All chromosomes", "value": "all"}] + [{"label": c, "value": c} for c in state.get("chromosomes", [])]
     mode = ""
     if state.get("density"):
         mode = f"Density of genes per window of {int(state.get('window') or 0) / 1000:,.0f} kb"
         mode += (" (select a chromosome to see the genes)." if state.get("chromosome", "all") == "all"
                  else " (chromosome too long to draw each gene).")
-    return options, state.get("chromosome", "all"), {'display': 'inline-block', 'margin-right': '10px', 'width': '200px'}, mode
+    # Do not rewrite an unchanged value: Dash would trigger heatmap_PAV_callback a second time while the
+    # first one (started by the user's choice) is still computing; the second call ends at once
+    # (PreventUpdate, chromosome already recorded) and Dash then DISCARDS the answer of the first one,
+    # so the heatmap stayed on the previous chromosome (e.g. back to "All chromosomes").
+    value = state.get("chromosome", "all")
+    if value == current_value:
+        value = no_update
+    return options, value, {'display': 'inline-block', 'margin-right': '10px', 'width': '260px'}, mode
+
+
+# "Order gene clusters by": the physical position is disabled above PAV_HEATMAP_BLOCKS_MIN_CLUSTERS clusters
+# (the heatmap is then drawn as blocks of identical adjacent patterns, in the hierarchical order).
+@app.callback(
+    Output('ordering', 'options'),
+    Output('ordering', 'value', allow_duplicate=True),
+    Input('nb_of_pangenes', 'children'),
+    State('ordering', 'value'),
+    prevent_initial_call=True
+)
+def limit_pav_ordering(nb_pangenes, current_ordering):
+    try:
+        n = int(str(nb_pangenes).replace(",", "").replace(" ", ""))
+    except (TypeError, ValueError):
+        n = 0
+    too_many = n > PAV_HEATMAP_BLOCKS_MIN_CLUSTERS
+    label = 'Physical position in ref genome'
+    if too_many:
+        label += f' (not available above {PAV_HEATMAP_BLOCKS_MIN_CLUSTERS:,} clusters)'
+    options = [{'label': 'Hierarchical clustering', 'value': 'Hierarchical clustering'},
+               {'label': label, 'value': 'Physical position in ref genome', 'disabled': too_many}]
+    # only change the value if needed: rewriting it would redraw the heatmap a second time
+    value = 'Hierarchical clustering' if (too_many and current_ordering != 'Hierarchical clustering') else no_update
+    return options, value
 
 
 def _genes_chromosome_counts(session, chromosome):
@@ -12360,7 +12447,10 @@ def get_cluster_from_trigger(triggered, cell1, cell2, cell3, cell4, event_circos
                 return str(cell.get("value") or "")
             return ""
         if triggered == "PAV_graph" and event_pav:
-            return str(event_pav['points'][0]['x'])
+            point = event_pav['points'][0]
+            if point.get('customdata') is not None:   # block of identical patterns: its first cluster
+                return str(point['customdata'])
+            return str(point['x'])
         if triggered == "my-dashbio-default-circos" and event_circos:
             return str(event_circos['name'])
     except (KeyError, IndexError, TypeError):
