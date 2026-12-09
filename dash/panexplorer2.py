@@ -4530,7 +4530,7 @@ def show_nodes_on_pav(n_show, n_clear, selected_rows, node_names):
     Output('graph_COG_enrichment', 'figure'),    
     Input("activate_pattern", "n_clicks"),
     State("selected-cell", "data"),
-    State("PAV_graph", "figure"),
+    State("PAV_graph", "id"),   # was State("PAV_graph", "figure"): never used, but the whole heatmap was uploaded at each call
     Input('metadata_table','selectedRows'),
     State('projets', 'value'),
     State('url','hash'),
@@ -8637,6 +8637,46 @@ def heatmap_PAV_callback(proj_title,session,ordering,metadata_table,reference,co
                        chromosome=genes_chromosome or "all")
 
 
+# Gene PAV heatmap: above this number of gene clusters, adjacent columns (in the displayed order)
+# are grouped so that the figure stays light (e.g. 70,000 OrthoFinder clusters x 10 genomes).
+PAV_HEATMAP_MAX_COLUMNS = 10000
+
+
+def _pav_bin_columns(z, cluster_names, max_columns=PAV_HEATMAP_MAX_COLUMNS, continuous=False, keep_value=None):
+    """Groups adjacent columns of the PAV heatmap when there are more than max_columns clusters.
+
+    z: list of rows (one per genome), cluster_names: one name per column.
+    Returns (z_binned, names_binned, bin_starts, bin_size); bin_size == 1 means unchanged.
+    - continuous=True ("Level of presence", "Gene copy number"): mean of the group.
+    - otherwise (presence / categorical codes): the genome is "present" in the group if it has a gene in
+      at least half of the clusters of the group, and then keeps the highest code of the group
+      (e.g. red highlight > teal presence); keep_value (search highlight = 1) is kept as soon as
+      one cluster of the group has it, so that a matching cluster never disappears.
+    The name of a group is the name of its first cluster (a click on the column opens this cluster)."""
+    n = len(cluster_names)
+    if n <= max_columns or not z:
+        return z, cluster_names, list(range(n)), 1
+    bin_size = int(np.ceil(n / max_columns))
+    arr = np.asarray(z, dtype=float)
+    arr = np.nan_to_num(arr, nan=0.0)
+    starts = np.arange(0, n, bin_size)
+    if continuous:
+        sums = np.add.reduceat(arr, starts, axis=1)
+        counts = np.diff(np.append(starts, n))
+        binned = sums / counts
+    else:
+        present = np.add.reduceat((arr > 0).astype(float), starts, axis=1)
+        counts = np.diff(np.append(starts, n))
+        maxi = np.maximum.reduceat(arr, starts, axis=1)
+        binned = np.where(present >= counts / 2.0, maxi, 0.0)
+        if keep_value is not None:
+            has_keep = np.maximum.reduceat((arr == keep_value).astype(float), starts, axis=1) > 0
+            binned = np.where(has_keep, keep_value, binned)
+    names = [cluster_names[i] for i in starts]
+    return binned.tolist(), names, starts.tolist(), bin_size
+
+
+
 def heatmap_PAV(proj_title,session,ordering,metadata_table,reference,colorizing_labels,cluster_search,bedfile,colorizing,highlight_button,
                 search_type='keyword', search_mode='highlight', search_combine='or', search_recluster=True, return_status=False,
                 chromosome=None):
@@ -8989,6 +9029,17 @@ def heatmap_PAV(proj_title,session,ordering,metadata_table,reference,colorizing_
         y_labels.append(row[0])
         z.append(list(row[1:]))
 
+    # too many clusters for one column each (e.g. 70,000 OrthoFinder clusters): group adjacent columns
+    nb_clusters_total = len(cluster_names)
+    cluster_names_full = cluster_names
+    z, cluster_names, pav_bin_starts, pav_bin_size = _pav_bin_columns(
+        z, cluster_names,
+        continuous=colorizing in ("Level of presence", "Gene copy number"),
+        keep_value=1 if search_highlight else None)
+    if pav_bin_size > 1:
+        logger.warning("PAV heatmap: %d gene clusters grouped by %d (%d columns)",
+                       nb_clusters_total, pav_bin_size, len(cluster_names))
+
 
     # colorscale = [
     #     [0.00, "whitesmoke"], [0.25, "whitesmoke"],
@@ -9011,7 +9062,14 @@ def heatmap_PAV(proj_title,session,ordering,metadata_table,reference,colorizing_
         if (search_filter or chromosome_filter) and ordering == "Hierarchical clustering":
             # p-values in the order of the (filtered, possibly re-clustered) heatmap columns
             pval_by_id = dict(zip(_pav_cluster_ids(df_scoary_results['Gene']), df_scoary_results['log_pval']))
-            pvalues_list = [pval_by_id.get(i) for i in _pav_cluster_ids(pd.Series(cluster_names)).tolist()]
+            pvalues_list = [pval_by_id.get(i) for i in _pav_cluster_ids(pd.Series(cluster_names_full)).tolist()]
+        if pav_bin_size > 1:
+            # grouped columns: best p-value (max -log10) of each group
+            pv = pd.to_numeric(pd.Series(pvalues_list[:nb_clusters_total]), errors='coerce').to_numpy()
+            if len(pv) < nb_clusters_total:
+                pv = np.append(pv, [np.nan] * (nb_clusters_total - len(pv)))
+            pvalues_list = [None if np.all(np.isnan(g)) else float(np.nanmax(g))
+                            for g in np.split(pv, pav_bin_starts[1:])]
         
 
 
@@ -9151,10 +9209,16 @@ def heatmap_PAV(proj_title,session,ordering,metadata_table,reference,colorizing_
     else:
         fig.update_traces(showscale=False)
     if search_filter:
-        fig.update_layout(title_text=f"Presence/Absence Variation (PAV) matrix of genes — filtered on the search ({len(cluster_names)} clusters)")
+        fig.update_layout(title_text=f"Presence/Absence Variation (PAV) matrix of genes — filtered on the search ({nb_clusters_total} clusters)")
     if chromosome_filter:
         title = fig.layout.title.text or "Presence/Absence Variation (PAV) matrix of genes"
-        fig.update_layout(title_text=f"{title} — chromosome {chromosome} of the reference ({len(cluster_names):,} clusters)")
+        fig.update_layout(title_text=f"{title} — chromosome {chromosome} of the reference ({nb_clusters_total:,} clusters)")
+    if pav_bin_size > 1:
+        title = fig.layout.title.text or "Presence/Absence Variation (PAV) matrix of genes"
+        fig.update_layout(
+            title_text=f"{title}<br><sup>{nb_clusters_total:,} gene clusters: each column groups {pav_bin_size} adjacent clusters "
+                       f"(present if found in at least half of them). Use the search (Filter) or a chromosome to see each cluster.</sup>",
+            xaxis=dict(showticklabels=False))
     return (fig, search_status) if return_status else fig
 
 
