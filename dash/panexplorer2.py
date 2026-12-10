@@ -2255,7 +2255,8 @@ html.Div(id='genes-cog-results', style={'display': 'none'}, children=[
 
                     ]),
                     
-                    dcc.Tab(label='KEGG pathways', style=tab_style, selected_style=tab_selected_style, children=[
+                    # hidden by trigger_heavy_update when there is no KEGG data to display (2026-12-10)
+                    dcc.Tab(label='KEGG pathways', id='tab_kegg', style={'display': 'none'}, selected_style=tab_selected_style, children=[
                         html.Div(id='kegg_tab_content', children=[
                             html.Br(),
                             html.Div(className="row", id='keggs', children=[
@@ -6457,6 +6458,7 @@ def _build_segments_outputs(directory, session, reference, list_sp2, specific_to
     Output('tab_snps','style'),
     Output('tab_ani','style'),
     Output('tab_defense','style'),
+    Output('tab_kegg','style'),
     Output('current_session','value'),
     Output('colorizing_pca','options'),
     Output('colorizing_tree','options'),
@@ -7198,6 +7200,7 @@ def trigger_heavy_update(reference,ordering,colorizing,colorizing_labels,proj_ti
     ##############################
     fig_modules = None
     fig_pathways = None
+    nb_kegg_modules = nb_kegg_pathways = 0
     if os.path.exists(directory+"/kegg_of_clusters.txt") and os.path.getsize(directory+"/kegg_of_clusters.txt") > 0 :
 
         data_kegg = pd.read_csv(directory+'/kegg_of_clusters.txt',sep='\t',header=None,names=["module", "module_name", "KO", "cluster"])
@@ -7240,6 +7243,7 @@ def trigger_heavy_update(reference,ordering,colorizing,colorizing_labels,proj_ti
 
 
         
+        nb_kegg_modules = heat_norm.shape[1]
         fig_modules.update_layout(
             title="KEGG modules: Relative KEGG module completeness across genomes",
             yaxis_title="Genomes",
@@ -7266,6 +7270,7 @@ def trigger_heavy_update(reference,ordering,colorizing,colorizing_labels,proj_ti
                 colorbar_title="Deviation from pathway mean (KO)"
             )
         )
+        nb_kegg_pathways = heat_norm.shape[1]
         fig_pathways.update_layout(
             title="KEGG pathways: Relative KEGG pathways completeness across genomes",
             yaxis_title="Genomes",
@@ -7274,6 +7279,9 @@ def trigger_heavy_update(reference,ordering,colorizing,colorizing_labels,proj_ti
 
 
 
+
+    # KEGG tab shown only when there is something to display
+    tab_style_kegg = tab_style if (nb_kegg_modules > 0 or nb_kegg_pathways > 0) else {'display': 'none'}
 
     ############################################################
     # accessory-based tree
@@ -7587,7 +7595,7 @@ def trigger_heavy_update(reference,ordering,colorizing,colorizing_labels,proj_ti
     _timer.step("segments + tables")
     _timer.done()
     dprint("ok6")
-    return "",nb_genomes, str(nb_pangenes),str(nb_coregenes), str(nb_specific_genes),nb_genomes,nb_segments,nb_links,nb_of_vntr,nb_genomes,nb_of_snps,nb_genomes,fig,upset_plot,table_pangenes,columnDefs3,table_cluster1,columnDefs3,table_cluster2,columnDefs3,fig_ANI,fig_gene,fig_pie,fig_COG2,fig_modules,fig_pathways,fig_rarefaction,*_genes_circos_display(session, current_layout, current_tracks),reference, graph_macrosynteny, clinker, mlva_table, graph_mlva, fig_scatter, "", "", {'display': 'block'}, fig_VCF, fig_snmf, fig_cross_entropy, graph_gfa2, node_names, '', tab_style_segments, tab_style_repeats, tab_style_snps, tab_style_ani,tab_style_defense, session,list_metadata_columns + ['Population as defined by sNMF'],list_metadata_columns + ['Population as defined by sNMF'],list_metadata_columns + ['HierarchicalClustering'], empty_figure(),empty_figure(),nb_of_clusters,nb_of_selected_clusters,nb_of_selected_clusters2,circos_legend,circos_legend2, pcoa, table_clustering_assignation,upset_plot_segments,fig_defense
+    return "",nb_genomes, str(nb_pangenes),str(nb_coregenes), str(nb_specific_genes),nb_genomes,nb_segments,nb_links,nb_of_vntr,nb_genomes,nb_of_snps,nb_genomes,fig,upset_plot,table_pangenes,columnDefs3,table_cluster1,columnDefs3,table_cluster2,columnDefs3,fig_ANI,fig_gene,fig_pie,fig_COG2,fig_modules,fig_pathways,fig_rarefaction,*_genes_circos_display(session, current_layout, current_tracks),reference, graph_macrosynteny, clinker, mlva_table, graph_mlva, fig_scatter, "", "", {'display': 'block'}, fig_VCF, fig_snmf, fig_cross_entropy, graph_gfa2, node_names, '', tab_style_segments, tab_style_repeats, tab_style_snps, tab_style_ani,tab_style_defense, tab_style_kegg, session,list_metadata_columns + ['Population as defined by sNMF'],list_metadata_columns + ['Population as defined by sNMF'],list_metadata_columns + ['HierarchicalClustering'], empty_figure(),empty_figure(),nb_of_clusters,nb_of_selected_clusters,nb_of_selected_clusters2,circos_legend,circos_legend2, pcoa, table_clustering_assignation,upset_plot_segments,fig_defense
 
 ############################################
 # Disable button during loading
