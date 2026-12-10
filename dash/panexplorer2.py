@@ -2343,6 +2343,14 @@ html.Div(id='genes-cog-results', style={'display': 'none'}, children=[
                                                     dcc.Store(id='table_coregenes-light'),
                                                     dcc.Store(id='table_accessory-light'),
                                                     dcc.Store(id='table_pangenes-filtered'),
+                                                    dcc.Store(id='table_segments_list-light'),
+                                                    dcc.Store(id='table_snps_list-light'),
+                                                    dcc.Store(id='table_snps_list-circos'),
+                                                    dcc.Store(id='table_snps_pattern-circos'),
+                                                    dcc.Store(id='table_snps_opposite-circos'),
+                                                    # highlight overlays of the heatmaps (merged into the figure in the browser)
+                                                    dcc.Store(id='graph_gfa2-highlight'),
+                                                    dcc.Store(id='VCF_graph-highlight'),
                                                     html.Div("Segments/Nodes (Pangenome size)")
                                                 ],
                                                 style={"textAlign": "center"}
@@ -4554,7 +4562,7 @@ def show_nodes_on_pav(n_show, n_clear, selected_rows, node_names):
     State('url','hash'),
     State("current_session", 'value'),
     State("my-dashbio-default-circos", "layout"),
-    State("my-dashbio-default-circos", "tracks"),
+    State("my-dashbio-default-circos", "id"),
     State("reference",'value'),
     State('projets', 'value'),
     Input('ordering', 'value'),
@@ -4569,6 +4577,7 @@ def show_nodes_on_pav(n_show, n_clear, selected_rows, node_names):
     prevent_initial_call=True
 )
 def apply_selection_in_PAV(n_clicks, selected_cell, current_figure, metadata_table,projets,url,session,current_layout,current_tracks,reference,proj_title,ordering,colorizing,colorizing_labels,cluster_search,bedfile,search_type='keyword',search_mode='highlight',search_combine='or'):
+    current_tracks = _genes_circos_tracks_from_server(session)
 
     if not n_clicks or not selected_cell:
         raise PreventUpdate
@@ -5749,6 +5758,25 @@ def _is_display(items):
     return bool(items) and isinstance(items[0], dict) and bool(items[0].get("_display"))
 
 
+def _genes_circos_tracks_from_server(session):
+    """Tracks of the Circos of genes as displayed in the browser, rebuilt from the copy kept on the
+    server (data marked "_display": _genes_circos_display replaces them by the complete version).
+    The callbacks no longer receive the tracks from the browser (up to several MB per click).
+    [] when no Circos was built for this session."""
+    state = _load_genes_circos_state(session) if session else {}
+    full = (state or {}).get("tracks") or []
+    if not full:
+        return []
+    out = []
+    for t in full:
+        t = t or {}
+        out.append({"type": t.get("type", "HIGHLIGHT"), "config": dict(t.get("config") or {}),
+                    "data": [{"_display": True}]})
+    while len(out) < 4:
+        out.append({"type": "HIGHLIGHT", "config": {}, "data": [{"_display": True}]})
+    return out
+
+
 def _genes_circos_display(session, layout, tracks, chromosome=None):
     """(layout, tracks) to send to the Circos of genes. layout / tracks are those built by a callback:
     tracks (or layout) already transformed for the display (marked with "_display") are replaced by
@@ -6433,8 +6461,8 @@ def _build_segments_outputs(directory, session, reference, list_sp2, specific_to
     State('cluster_search','value'),
     State('bedfile','value'),
     State('metadata_table','selectedRows'),
-    State("my-dashbio-default-circos", "layout"),
-    State("my-dashbio-default-circos", "tracks"),
+    State("my-dashbio-default-circos", "id"),
+    State("my-dashbio-default-circos", "size"),     # unused (tracks rebuilt in the callback); distinct from the State above
     State("chromosome",'value'),
     State("minimal_size_block",'value'),
     State('pav_search_type','value'),
@@ -6447,6 +6475,8 @@ def _build_segments_outputs(directory, session, reference, list_sp2, specific_to
     prevent_initial_call=True
 )
 def trigger_heavy_update(reference,ordering,colorizing,colorizing_labels,proj_title,url,n_clicks,specific_to,cluster_search,bedfile,metadata_table,current_layout,current_tracks,chromosome, minimal_size_block, search_type='keyword', search_mode='highlight', search_combine='or', segments_chromosome=None, segments_min_length=None):
+    # the Circos is entirely rebuilt here: its layout / tracks are no longer sent by the browser
+    current_layout, current_tracks = None, [{}, {}, {}, {}]
     if not proj_title:
         return "No project."
     row = query_db("SELECT path FROM projects WHERE title = ?", (proj_title,), one=True)
@@ -8585,11 +8615,12 @@ def _pav_table_title(current, default, n, filtered):
     State('nb_of_clusters', 'children'),
     State('nb_of_selected_clusters', 'children'),
     State('nb_of_selected_clusters2', 'children'),
-    State('my-dashbio-default-circos', 'tracks'),
+    State('my-dashbio-default-circos', 'id'),
     prevent_initial_call=True
 )
 def apply_pav_search_to_tables_and_circos(n_search, search_mode, session, proj_title, cluster_search, bedfile, search_type, search_combine,
                                           was_filtered, title1, title2, title3, current_tracks):
+    current_tracks = _genes_circos_tracks_from_server(session)
     """Filter mode: the gene tables (all / core or pattern / singletons or opposite pattern) and the
     Circos tracks are restricted to the clusters found by the search. Highlight mode or empty search:
     the full content is restored (only if it had been filtered, to avoid useless reloads)."""
@@ -10283,10 +10314,11 @@ def download_matrix(n,session,pathname,reference):
     Input("graph_singletons","clickData"),
     State("current_session", 'value'),
     State("my-dashbio-default-circos", "layout"),
-    State("my-dashbio-default-circos", "tracks"),
+    State("my-dashbio-default-circos", "id"),
     prevent_initial_call=True
 )
 def show_cluster_with_combination(click_upset,click_singletons,session,current_layout,current_tracks):
+    current_tracks = _genes_circos_tracks_from_server(session)
 
     # click on the upset plot or on the barplot of singletons per genome (Statistics view):
     # both carry the PAV combination (string of 0/1 in the column order of df_upset.csv)
@@ -11739,8 +11771,7 @@ def _old_build_segments_pcoa_figure(session, reference):
     Output('segments-pangwas-results', 'style', allow_duplicate=True),
     Input('run-clustering-segments', 'n_clicks'),
     Input('recalculate-clustering-segments', 'n_clicks'),
-    State('table_segments_list', 'virtualRowData'),
-    State('table_segments_list', 'rowData'),
+    State('table_segments_list-light', 'data'),
     State('clustering-method-segments', 'value'),
     State('clustering-parameter-segments', 'value'),
     State('current_session', 'value'),
@@ -11748,8 +11779,9 @@ def _old_build_segments_pcoa_figure(session, reference):
     State('colorizing_tree1-segments', 'value'),
     prevent_initial_call=True
 )
-def update_clustering_segments(*args):
-    return (*_update_clustering_segments_impl(*args), {'display': 'none'})
+def update_clustering_segments(n_run, n_recalc, light, *args):
+    v1, r1 = light_table_rows(light)
+    return (*_update_clustering_segments_impl(n_run, n_recalc, v1, r1, *args), {'display': 'none'})
 
 
 def _update_clustering_segments_impl(n_run, n_recalc, v1, r1, method, parameter, session, reference, colorizing_tree):
@@ -12270,7 +12302,7 @@ def genes_chromosome_warning(chromosome, session):
     Output('my-dashbio-default-circos', 'tracks', allow_duplicate=True),
     Input('genes_circos_chromosome', 'value'),
     State('current_session', 'value'),
-    State('my-dashbio-default-circos', 'tracks'),
+    State('my-dashbio-default-circos', 'id'),
     prevent_initial_call=True
 )
 def change_genes_circos_chromosome(chromosome, session, current_tracks):
@@ -12279,6 +12311,7 @@ def change_genes_circos_chromosome(chromosome, session, current_tracks):
     state = _load_genes_circos_state(session)
     if not state or state.get("chromosome") == chromosome:
         raise PreventUpdate
+    current_tracks = _genes_circos_tracks_from_server(session)
     return _genes_circos_display(session, None, current_tracks or [], chromosome)
 
 @app.callback(
@@ -12607,6 +12640,70 @@ def segment_columns_to_shapes(indices, color):
     return shapes
 
 
+def _highlight_item(z, x, y, meta, color, label):
+    """Overlay heatmap (cells = 1 drawn in `color`, None transparent) + its legend entry."""
+    return {
+        "heatmap": go.Heatmap(z=z, x=x, y=y, meta=meta, colorscale=[[0, color], [1, color]], zmin=0, zmax=1,
+                              showscale=False, hoverinfo="skip", hoverongaps=False).to_plotly_json(),
+        "legend": go.Scatter(x=[None], y=[None], mode="markers", meta=meta, name=label,
+                             marker=dict(symbol="square", size=12, color=color), showlegend=True,
+                             hoverinfo="skip").to_plotly_json(),
+    }
+
+
+# Merges the highlight overlays computed by the server into the figure displayed in the browser:
+# removes the previous highlight (traces with the same meta), keeps (filter_displayed) only the columns
+# drawn in the heatmap, adds the 2nd legend. The (large) figure never travels to the server.
+HEATMAP_HIGHLIGHT_JS = """
+function(h, fig) {
+    const dc = window.dash_clientside;
+    if (!h || !fig) { return dc.no_update; }
+    const removeNames = h.remove_names || [];
+    let data = (fig.data || []).filter(t => t.meta !== h.meta && !removeNames.includes(t.name));
+    if (h.hide_scatter_legend) {
+        data = data.map(t => (t.type === "scatter") ? Object.assign({}, t, {showlegend: false}) : t);
+    }
+    const layout = Object.assign({}, fig.layout || {});
+    if (h.clear_shapes) { layout.shapes = []; }
+    let displayed = null;
+    if (h.filter_displayed) {
+        displayed = new Set();
+        for (const t of data) {
+            if (t.type === "heatmap" && t.x) { for (const x of t.x) { displayed.add(String(x)); } }
+        }
+    }
+    let added = false;
+    for (const it of (h.items || [])) {
+        let hm = it.heatmap;
+        if (displayed) {
+            const keep = [];
+            (hm.x || []).forEach((x, i) => { if (displayed.has(String(x))) { keep.push(i); } });
+            if (!keep.length) { continue; }
+            hm = Object.assign({}, hm, {x: keep.map(i => hm.x[i]),
+                                        z: (hm.z || []).map(row => keep.map(i => row[i]))});
+        }
+        data.push(hm);
+        data.push(it.legend);
+        added = true;
+    }
+    layout.showlegend = added;
+    if (added) {
+        layout.legend = {orientation: "h", yanchor: "bottom", y: 1.0, xanchor: "right", x: 1,
+                         title: {text: "Selection: "}};
+    }
+    return Object.assign({}, fig, {data: data, layout: layout});
+}
+"""
+for _graph in ("graph_gfa2", "VCF_graph"):
+    app.clientside_callback(
+        HEATMAP_HIGHLIGHT_JS,
+        Output(_graph, "figure", allow_duplicate=True),
+        Input(_graph + "-highlight", "data"),
+        State(_graph, "figure"),
+        prevent_initial_call=True
+    )
+
+
 @app.callback(
     Output("detail-modal-segment", "is_open", allow_duplicate=True),
     Output("table_segments_list", "rowData", allow_duplicate=True),
@@ -12622,15 +12719,14 @@ def segment_columns_to_shapes(indices, color):
     Output("circos_segments_legend_specific", "children", allow_duplicate=True),
     Output("ref_genome_segments", "children", allow_duplicate=True),
     Output("specific_to", "value", allow_duplicate=True),
-    Output("graph_gfa2", "figure", allow_duplicate=True),
+    Output("graph_gfa2-highlight", "data"),
     Input("activate_pattern_segment", "n_clicks"),
     State("selected-cell-segment", "data"),
     State("current_session", "value"),
     State("reference", "value"),
-    State("graph_gfa2", "figure"),
     prevent_initial_call=True
 )
-def apply_selection_in_PAV_segments(n_clicks, selected_cell, session, reference, current_figure):
+def apply_selection_in_PAV_segments(n_clicks, selected_cell, session, reference):
     if not n_clicks or not selected_cell or not session or not reference:
         raise PreventUpdate
     segment = str(selected_cell.get("value") or "")
@@ -12657,49 +12753,25 @@ def apply_selection_in_PAV_segments(n_clicks, selected_cell, session, reference,
 
     # highlight on the heatmap, only on the cells where the segment is PRESENT
     # (absent cells stay white): one transparent overlay heatmap per pattern
-    if not current_figure:
-        fig_out = dash.no_update
-    else:
-        fig_out = current_figure
-        # remove the highlight of a previous selection (overlays + legend entries)
-        fig_out["data"] = [t for t in fig_out.get("data", [])
-                           if t.get("meta") != "segment_highlight"
-                           and t.get("name") not in ("pattern_segments", "opposite_pattern_segments")]
-        for t in fig_out["data"]:
-            if t.get("type") == "scatter":
-                t["showlegend"] = False      # e.g. Pan-GWAS scatter: keep the legend for the selection only
-        layout = fig_out.setdefault("layout", {})
-        layout["shapes"] = []
-        presence_all = df_pav_node[list_strains].apply(pd.to_numeric, errors="coerce").fillna(0).abs() > 0
-        node_names_all = df_pav_node["Node"].tolist()
-        added = False
-        for records, color, label in ((view[2], "#e31a1a", f"Selected segments (same PAV pattern as {segment})"),
-                                      (view[3], "#7e099b", "Segments with the opposite PAV pattern")):
-            nodes = {r["Node"] for r in records}
-            if not nodes:
-                continue
-            in_pattern = df_pav_node["Node"].isin(nodes).values
-            # z: rows = genomes, columns = segments; 1 = selected AND present, None = transparent
-            # (absent cells stay white)
-            mask = presence_all.values & in_pattern[:, None]
-            z = [[1 if mask[j, i] else None for j in range(len(node_names_all))]
-                 for i in range(len(list_strains))]
-            fig_out["data"].append(go.Heatmap(
-                z=z, x=node_names_all, y=list_strains, meta="segment_highlight",
-                colorscale=[[0, color], [1, color]], zmin=0, zmax=1,
-                showscale=False, hoverinfo="skip", hoverongaps=False,
-            ).to_plotly_json())
-            # 2nd legend: what the red / purple cells mean
-            fig_out["data"].append(go.Scatter(
-                x=[None], y=[None], mode="markers", meta="segment_highlight", name=label,
-                marker=dict(symbol="square", size=12, color=color),
-                showlegend=True, hoverinfo="skip",
-            ).to_plotly_json())
-            added = True
-        layout["showlegend"] = added
-        if added:
-            layout["legend"] = dict(orientation="h", yanchor="bottom", y=1.0, xanchor="right", x=1,
-                                    title=dict(text="Selection: "))
+    # highlight on the heatmap, merged into the displayed figure in the browser (heatmap_highlight_js):
+    # the figure is no longer sent to the server
+    presence_all = df_pav_node[list_strains].apply(pd.to_numeric, errors="coerce").fillna(0).abs() > 0
+    node_names_all = df_pav_node["Node"].tolist()
+    items = []
+    for records, color, label in ((view[2], "#e31a1a", f"Selected segments (same PAV pattern as {segment})"),
+                                  (view[3], "#7e099b", "Segments with the opposite PAV pattern")):
+        nodes = {r["Node"] for r in records}
+        if not nodes:
+            continue
+        in_pattern = df_pav_node["Node"].isin(nodes).values
+        # z: rows = genomes, columns = segments; 1 = selected AND present, None = transparent
+        # (absent cells stay white)
+        mask = presence_all.values & in_pattern[:, None]
+        z = [[1 if mask[j, i] else None for j in range(len(node_names_all))]
+             for i in range(len(list_strains))]
+        items.append(_highlight_item(z, node_names_all, list_strains, "segment_highlight", color, label))
+    fig_out = {"meta": "segment_highlight", "remove_names": ["pattern_segments", "opposite_pattern_segments"],
+               "hide_scatter_legend": True, "clear_shapes": True, "filter_displayed": False, "items": items}
 
     return (False,) + tuple(view) + (selection, fig_out)
 
@@ -13119,14 +13191,13 @@ def update_detail_snp(click_vcf, cell1, cell2, cell3, session):
     Output("detail-modal-snp", "is_open", allow_duplicate=True),
     *[Output(o.split(".")[0], o.split(".")[1], allow_duplicate=True) for o in SNP_OUTPUTS],
     Output("specific_to", "value", allow_duplicate=True),
-    Output("VCF_graph", "figure", allow_duplicate=True),
+    Output("VCF_graph-highlight", "data"),
     Input("activate_pattern_snp", "n_clicks"),
     State("selected-cell-snp", "data"),
     State("current_session", "value"),
-    State("VCF_graph", "figure"),
     prevent_initial_call=True
 )
-def apply_selection_in_snps(n_clicks, selected_cell, session, current_figure):
+def apply_selection_in_snps(n_clicks, selected_cell, session):
     if not n_clicks or not selected_cell or not session:
         raise PreventUpdate
     snp = str(selected_cell.get("value") or "")
@@ -13140,39 +13211,21 @@ def apply_selection_in_snps(n_clicks, selected_cell, session, current_figure):
         raise PreventUpdate
     view = compute_snps_view(session, selection)
 
-    # highlight on the genotyping matrix: only the cells carrying the Alt allele, + a 2nd legend
-    fig_out = dash.no_update
-    if current_figure:
-        fig_out = current_figure
-        fig_out["data"] = [t for t in fig_out.get("data", []) if t.get("meta") != "snp_highlight"]
-        layout = fig_out.setdefault("layout", {})
-        displayed = set()
-        for t in fig_out["data"]:
-            if t.get("type") == "heatmap" and t.get("x") is not None:
-                displayed.update(str(x) for x in t["x"])
-        added = False
-        for records, color, label in ((view[2], "#e31a1a", f"SNPs with the same genotype pattern as {snp}"),
-                                      (view[3], "#7e099b", "SNPs with the opposite genotype pattern")):
-            snps = [r["SNP"] for r in records if r["SNP"] in displayed]
-            if not snps:
-                continue
-            sub = df_alt.loc[snps]
-            # rows = genomes, columns = SNPs; 1 = Alt allele (highlighted), None = transparent
-            z = [[1 if v == 1 else None for v in sub[g].values] for g in sub.columns]
-            fig_out["data"].append(go.Heatmap(
-                z=z, x=snps, y=list(sub.columns), meta="snp_highlight",
-                colorscale=[[0, color], [1, color]], zmin=0, zmax=1,
-                showscale=False, hoverinfo="skip", hoverongaps=False,
-            ).to_plotly_json())
-            fig_out["data"].append(go.Scatter(
-                x=[None], y=[None], mode="markers", meta="snp_highlight", name=label,
-                marker=dict(symbol="square", size=12, color=color), showlegend=True, hoverinfo="skip",
-            ).to_plotly_json())
-            added = True
-        layout["showlegend"] = added
-        if added:
-            layout["legend"] = dict(orientation="h", yanchor="bottom", y=1.0, xanchor="right", x=1,
-                                    title=dict(text="Selection: "))
+    # highlight on the genotyping matrix: only the cells carrying the Alt allele, + a 2nd legend.
+    # Merged into the displayed figure in the browser (heatmap_highlight_js), which keeps only the
+    # SNPs drawn in the heatmap: the figure is no longer sent to the server
+    items = []
+    for records, color, label in ((view[2], "#e31a1a", f"SNPs with the same genotype pattern as {snp}"),
+                                  (view[3], "#7e099b", "SNPs with the opposite genotype pattern")):
+        snps = [r["SNP"] for r in records if r["SNP"] in df_alt.index]
+        if not snps:
+            continue
+        sub = df_alt.loc[snps]
+        # rows = genomes, columns = SNPs; 1 = Alt allele (highlighted), None = transparent
+        z = [[1 if v == 1 else None for v in sub[g].values] for g in sub.columns]
+        items.append(_highlight_item(z, snps, list(sub.columns), "snp_highlight", color, label))
+    fig_out = {"meta": "snp_highlight", "remove_names": [], "hide_scatter_legend": False,
+               "clear_shapes": False, "filter_displayed": True, "items": items}
 
     return (False,) + tuple(view) + (selection, fig_out)
 
@@ -13493,37 +13546,73 @@ def table_rows(virtual_rows, rows):
 # ~37 MB of JSON): sending rowData + virtualRowData to the server at each click took minutes on a
 # remote server and froze the browser. The browser now keeps only the cluster ids of the displayed
 # rows and the number of rows (~0.5 MB), and the server callbacks receive this light copy.
-_LIGHT_ROWS_JS = """
+def _light_rows_js(fields, displayed=True, with_flag=False):
+    """JavaScript (clientside callback) building a light copy of an AG Grid table: only `fields`,
+    stored by column, for the displayed rows (virtualRowData, after the filters) or for all the rows,
+    + the number of displayed rows and of rows. with_flag: also returns the "table is filtered" flag."""
+    rows_expr = ("(v !== undefined && v !== null) ? v : (r || [])" if displayed else "(r || [])")
+    ret = "[light, Boolean(total && rows.length < total)]" if with_flag else "light"
+    return """
 function(v, r) {
-    const rows = (v !== undefined && v !== null) ? v : (r || []);
-    const ids = [];
-    for (const x of rows) {
-        if (x && x.ClutserID !== undefined && x.ClutserID !== null) { ids.push(String(x.ClutserID)); }
+    const rows = %s;
+    const fields = %s;
+    const cols = {};
+    for (const f of fields) { cols[f] = new Array(rows.length); }
+    for (let i = 0; i < rows.length; i++) {
+        const x = rows[i] || {};
+        for (const f of fields) { const val = x[f]; cols[f][i] = (val === undefined) ? null : val; }
     }
     const total = (r || []).length;
-    return [{ids: ids, n: rows.length, total: total}, Boolean(total && rows.length < total)];
+    const light = {cols: cols, n: rows.length, total: total};
+    return %s;
 }
-"""
-for _t in ("table_pangenes", "table_coregenes", "table_accessory"):
+""" % (rows_expr, json.dumps(list(fields)), ret)
+
+
+def _register_light_rows(table, store, fields, displayed=True, flag_store=None, prevent_initial_call=False):
+    outputs = [Output(store, "data")] + ([Output(flag_store, "data")] if flag_store else [])
     app.clientside_callback(
-        _LIGHT_ROWS_JS if _t == "table_pangenes" else _LIGHT_ROWS_JS.replace(
-            "return [{ids: ids, n: rows.length, total: total}, Boolean(total && rows.length < total)];",
-            "return {ids: ids, n: rows.length, total: total};"),
-        *([Output(_t + "-light", "data"), Output("table_pangenes-filtered", "data")] if _t == "table_pangenes"
-          else [Output(_t + "-light", "data")]),
-        Input(_t, "virtualRowData"),
-        Input(_t, "rowData"),
+        _light_rows_js(fields, displayed, with_flag=bool(flag_store)),
+        *outputs,
+        Input(table, "virtualRowData"),
+        Input(table, "rowData"),
+        prevent_initial_call=prevent_initial_call,
     )
 
 
+# The tables can hold tens of thousands of rows (62,783 x 21 columns for 13 rice genomes = ~37 MB of
+# JSON): sending rowData + virtualRowData to the server at each click took minutes on a remote server
+# and froze the browser. The browser keeps a light copy (the columns needed by the server) and the
+# server callbacks receive it instead of the tables.
+_register_light_rows("table_pangenes", "table_pangenes-light", ["ClutserID"], flag_store="table_pangenes-filtered")
+_register_light_rows("table_coregenes", "table_coregenes-light", ["ClutserID"])
+_register_light_rows("table_accessory", "table_accessory-light", ["ClutserID"])
+_register_light_rows("table_segments_list", "table_segments_list-light", ["Node"])
+_register_light_rows("table_snps_list", "table_snps_list-light", ["SNP"])
+# Circos of the SNPs: all the rows of the 3 tables, only the columns drawn
+for _t in ("table_snps_list", "table_snps_pattern", "table_snps_opposite"):
+    _register_light_rows(_t, _t + "-circos", ["SNP", "Chrom", "Position", "Type"], displayed=False,
+                         prevent_initial_call=True)
+
+
+def light_rows(light):
+    """Rows (list of dicts) of a light copy."""
+    if not light:
+        return []
+    cols = light.get("cols")
+    if cols is None:                          # old format: {"ids": [...]}
+        return [{"ClutserID": i} for i in light.get("ids") or []]
+    n = int(light.get("n") or 0)
+    names = list(cols)
+    return [{f: cols[f][i] for f in names} for i in range(n)]
+
+
 def light_table_rows(light):
-    """(virtual rows, all rows) rebuilt from a light copy of a gene table: only the ClutserID of the
-    displayed rows are kept, and the list of all rows only has the right length."""
+    """(virtual rows, all rows) rebuilt from a light copy of a table: the displayed rows with only the
+    columns kept, and a list of all rows that only has the right length."""
     if not light:
         return None, None
-    ids = light.get("ids") or []
-    n = max(int(light.get("n") or 0), len(ids))
-    v = [{"ClutserID": i} for i in ids] + [{}] * (n - len(ids))
+    v = light_rows(light)
     r = [{}] * int(light.get("total") or 0)
     return v, r
 
@@ -13714,16 +13803,16 @@ def _records_for_grid(df):
     Output("pangwas-segments-status", "children"),
     Output("segments-clustering-results", "style", allow_duplicate=True),
     Input("pangwas-segments", "n_clicks"),
-    State("table_segments_list", "virtualRowData"),
-    State("table_segments_list", "rowData"),
+    State("table_segments_list-light", "data"),
     State("current_session", "value"),
     State("reference", "value"),
     State("specific_to", "value"),
     prevent_initial_call=True
 )
-def pangwas_segments(click, v1, r1, session, reference, specific_to):
+def pangwas_segments(click, light, session, reference, specific_to):
     if not click or not session or not reference or not validate_session_id(session):
         raise PreventUpdate
+    v1, r1 = light_table_rows(light)
     shown = {'display': 'block', 'paddingLeft': '15px'}
     hidden = {'display': 'none'}
     if not specific_to:
@@ -13900,8 +13989,7 @@ def hide_cog_results(_):
     Output('run-snmf-status', 'children'),
     Output('iframe-snptree', 'src', allow_duplicate=True),
     Input('run-snmf', 'n_clicks'),
-    State('table_snps_list', 'virtualRowData'),
-    State('table_snps_list', 'rowData'),
+    State('table_snps_list-light', 'data'),
     State('snmf-max-k', 'value'),
     State('current_session', 'value'),
     State('dimension_pca', 'value'),
@@ -13909,7 +13997,8 @@ def hide_cog_results(_):
     State('colorizing_pca', 'value'),
     prevent_initial_call=True
 )
-def run_snmf_on_selection(n_run, v1, r1, max_k, session, dimension_pca, colorizing_pca, colorizing_tree):
+def run_snmf_on_selection(n_run, light, max_k, session, dimension_pca, colorizing_pca, colorizing_tree):
+    v1, r1 = light_table_rows(light)
     return (*_run_snp_analyses(n_run, v1, r1, max_k, session, dimension_pca, colorizing_pca, colorizing_tree),)
 
 
@@ -14715,15 +14804,17 @@ def variant_points(rows, layout):
 @app.callback(
     Output("circos-snps", "layout"),
     Output("circos-snps", "tracks"),
-    Input("table_snps_list", "rowData"),
-    Input("table_snps_pattern", "rowData"),
-    Input("table_snps_opposite", "rowData"),
+    Input("table_snps_list-circos", "data"),
+    Input("table_snps_pattern-circos", "data"),
+    Input("table_snps_opposite-circos", "data"),
     State("current_session", "value"),
     prevent_initial_call=True
 )
 def update_circos_snps(variants, pattern, opposite, session):
     if not session:
         raise PreventUpdate
+    # light copies of the 3 tables (columns SNP, Chrom, Position, Type of all the rows)
+    variants, pattern, opposite = light_rows(variants), light_rows(pattern), light_rows(opposite)
     # the tables only contain the first SNP_TABLE_MAX_ROWS variants: the circos uses the complete
     # tables (cached tsv files) when they are larger
     prefix = tmp_dir + "/" + str(session)
@@ -15424,14 +15515,14 @@ def _group_cell_style(cmap):
     Output("primers-group", "value"),
     Input("run-popgen", "n_clicks"),
     State("popgen-groups", "value"),
-    State("table_snps_list", "virtualRowData"),
-    State("table_snps_list", "rowData"),
+    State("table_snps_list-light", "data"),
     State("current_session", "value"),
     prevent_initial_call=True
 )
-def run_popgen(n, group_by, v_rows, rows, session):
+def run_popgen(n, group_by, light, session):
     if not n or not session:
         raise PreventUpdate
+    v_rows, rows = light_table_rows(light)
     hidden = {"display": "none"}
     df_list, df_alt = build_snps_tables(session)
     if df_alt is None or df_alt.empty:
@@ -15529,20 +15620,23 @@ def update_circos_ticks_popgen(circos_layout):
     return circos_config_for_layout(circos_layout)
 
 
-@app.callback(
+# selection of the variant clicked in the Circos: done in the browser (the table is not sent to the server)
+app.clientside_callback(
+    """
+    function(event, rows) {
+        const dc = window.dash_clientside;
+        if (!event || !rows || !event.SNP) { throw dc.PreventUpdate; }
+        const sel = rows.filter(r => r && r.SNP === event.SNP && r.Group === event.Group);
+        if (!sel.length) { throw dc.PreventUpdate; }
+        return [sel, {rowId: sel[0].Group + "_" + sel[0].SNP}];
+    }
+    """,
     Output("table_popgen_specific", "selectedRows"),
     Output("table_popgen_specific", "scrollTo"),
     Input("circos-popgen", "eventDatum"),
     State("table_popgen_specific", "rowData"),
     prevent_initial_call=True
 )
-def select_popgen_variant(event, rows):
-    if not event or not rows or not event.get("SNP"):
-        raise PreventUpdate
-    sel = [r for r in rows if r.get("SNP") == event.get("SNP") and r.get("Group") == event.get("Group")]
-    if not sel:
-        raise PreventUpdate
-    return sel, {"rowId": f"{sel[0]['Group']}_{sel[0]['SNP']}"}
 
 
 @app.callback(
