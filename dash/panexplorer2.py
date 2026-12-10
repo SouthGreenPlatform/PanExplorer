@@ -9538,11 +9538,19 @@ def _macro_read_ptt_cached(ptt_file, mtime, size):
     genes, lengths, order = {}, {}, []
     with open(ptt_file, encoding="utf-8", errors="replace") as fh:
         ncols = None
+        chrom_col = None
         for line in fh:
             fields = line.rstrip("\r\n").split("\t")
             if ncols is None:
                 if fields and fields[0].strip() == "Location":
                     ncols = len(fields)
+                    # recent .ptt: chromosome / contig in a "block_id" column; older bacterial .ptt
+                    # (e.g. data_public/Xoo_Xoc) end with "Product": one sequence, called "1"
+                    names = [f.strip().lower() for f in fields]
+                    for name in ("block_id", "chromosome", "chrom", "contig"):
+                        if name in names:
+                            chrom_col = names.index(name)
+                            break
                 continue
             if len(fields) < 4 or ".." not in fields[0]:
                 continue
@@ -9552,7 +9560,7 @@ def _macro_read_ptt_cached(ptt_file, mtime, size):
                 continue
             if start > end:
                 start, end = end, start
-            chrom = fields[ncols - 1].strip() if len(fields) >= ncols else ""
+            chrom = fields[chrom_col].strip() if chrom_col is not None and len(fields) > chrom_col else ""
             if not chrom or chrom == "-":
                 chrom = "1"
             if chrom not in lengths:
