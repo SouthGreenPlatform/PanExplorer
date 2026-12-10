@@ -2337,6 +2337,12 @@ html.Div(id='genes-cog-results', style={'display': 'none'}, children=[
                                                     # changes at each computation of the segments (Display graphes, chromosome, size):
                                                     # triggers the tables, circos, statistics and controls of the tab Segments
                                                     dcc.Store(id='segments_version'),
+                                                    # light copies of the gene tables (cluster ids of the displayed rows + total),
+                                                    # filled in the browser: the analyses no longer upload the whole tables
+                                                    dcc.Store(id='table_pangenes-light'),
+                                                    dcc.Store(id='table_coregenes-light'),
+                                                    dcc.Store(id='table_accessory-light'),
+                                                    dcc.Store(id='table_pangenes-filtered'),
                                                     html.Div("Segments/Nodes (Pangenome size)")
                                                 ],
                                                 style={"textAlign": "center"}
@@ -10608,16 +10614,17 @@ def build_geo_pie_clusters(session, clusters_path=None, map_id="geo_pie_clusters
     Output('genes-pangwas-results', 'style', allow_duplicate=True),
     Input("run-clustering-genes", "n_clicks"),
     Input("recalculate-clustering", "n_clicks"),
-    State("table_pangenes", "virtualRowData"),
-    State("table_pangenes", "rowData"),
+    State("table_pangenes-light", "data"),
     State("clustering-method", "value"),
     State("clustering-parameter", "value"),
     State('current_session', 'value'),
     State('colorizing_tree1', 'value'),
     prevent_initial_call=True
 )
-def update_clustering(*args):
-    return (*_update_clustering_impl(*args), {'display': 'none'}, {'display': 'none'})
+def update_clustering(n_run, n_recalc, light, method, parameter, session, colorizing_tree):
+    v1, r1 = light_table_rows(light)
+    return (*_update_clustering_impl(n_run, n_recalc, v1, r1, method, parameter, session, colorizing_tree),
+            {'display': 'none'}, {'display': 'none'})
 
 
 def _update_clustering_impl(n_run, n_recalc, v1, r1, method, parameter, session, colorizing_tree):
@@ -10864,17 +10871,18 @@ def _pangwas_impl(click,session,specific_to,pathname):
     Output('genes-pangwas-results', 'style', allow_duplicate=True),
     Input("run-cog-genes", "n_clicks"),
     State("cog-comparison", "value"),
-    State("table_pangenes", "virtualRowData"),
-    State("table_pangenes", "rowData"),
-    State("table_coregenes", "virtualRowData"),
-    State("table_coregenes", "rowData"),
-    State("table_accessory", "virtualRowData"),
-    State("table_accessory", "rowData"),
+    State("table_pangenes-light", "data"),
+    State("table_coregenes-light", "data"),
+    State("table_accessory-light", "data"),
     State("current_session", 'value'),
     prevent_initial_call=True
 )
-def show_cog_enrichment(*args):
-    return (*_show_cog_enrichment_impl(*args), {'display': 'none'}, {'display': 'none'})
+def show_cog_enrichment(n_run, comparison, light1, light2, light3, session):
+    v1, r1 = light_table_rows(light1)
+    v2, r2 = light_table_rows(light2)
+    v3, r3 = light_table_rows(light3)
+    return (*_show_cog_enrichment_impl(n_run, comparison, v1, r1, v2, r2, v3, r3, session),
+            {'display': 'none'}, {'display': 'none'})
 
 
 def _show_cog_enrichment_impl(n_run, comparison, v1, r1, v2, r2, v3, r3, session):
@@ -13449,21 +13457,62 @@ def table_rows(virtual_rows, rows):
     return rows or []
 
 
+# The gene tables can hold tens of thousands of rows (62,783 x 21 columns for 13 rice genomes =
+# ~37 MB of JSON): sending rowData + virtualRowData to the server at each click took minutes on a
+# remote server and froze the browser. The browser now keeps only the cluster ids of the displayed
+# rows and the number of rows (~0.5 MB), and the server callbacks receive this light copy.
+_LIGHT_ROWS_JS = """
+function(v, r) {
+    const rows = (v !== undefined && v !== null) ? v : (r || []);
+    const ids = [];
+    for (const x of rows) {
+        if (x && x.ClutserID !== undefined && x.ClutserID !== null) { ids.push(String(x.ClutserID)); }
+    }
+    const total = (r || []).length;
+    return [{ids: ids, n: rows.length, total: total}, Boolean(total && rows.length < total)];
+}
+"""
+for _t in ("table_pangenes", "table_coregenes", "table_accessory"):
+    app.clientside_callback(
+        _LIGHT_ROWS_JS if _t == "table_pangenes" else _LIGHT_ROWS_JS.replace(
+            "return [{ids: ids, n: rows.length, total: total}, Boolean(total && rows.length < total)];",
+            "return {ids: ids, n: rows.length, total: total};"),
+        *([Output(_t + "-light", "data"), Output("table_pangenes-filtered", "data")] if _t == "table_pangenes"
+          else [Output(_t + "-light", "data")]),
+        Input(_t, "virtualRowData"),
+        Input(_t, "rowData"),
+    )
+
+
+def light_table_rows(light):
+    """(virtual rows, all rows) rebuilt from a light copy of a gene table: only the ClutserID of the
+    displayed rows are kept, and the list of all rows only has the right length."""
+    if not light:
+        return None, None
+    ids = light.get("ids") or []
+    n = max(int(light.get("n") or 0), len(ids))
+    v = [{"ClutserID": i} for i in ids] + [{}] * (n - len(ids))
+    r = [{}] * int(light.get("total") or 0)
+    return v, r
+
+
 def _register_count_callback(prefix, table, unit):
-    @app.callback(
+    # computed in the browser: a server callback received the whole table at each filter change
+    app.clientside_callback(
+        """
+        function(v, r) {
+            const n = (v !== undefined && v !== null) ? v.length : (r || []).length;
+            const total = (r || []).length;
+            let txt = "Analyses use the " + n + " %s displayed in the table above";
+            if (total && n < total) { txt += " (filtered from " + total + ")"; }
+            return txt;
+        }
+        """ % unit,
         Output(prefix + "-analysis-count", "children"),
         Input(table, "virtualRowData"),
         State(table, "rowData"),
         prevent_initial_call=True
     )
-    def _count(v, r):
-        rows = table_rows(v, r)
-        total = len(r or [])
-        txt = f"Analyses use the {len(rows)} {unit} displayed in the table above"
-        if total and len(rows) < total:
-            txt += f" (filtered from {total})"
-        return txt
-    return _count
 
 
 _register_count_callback("genes", "table_pangenes", "genes")
@@ -13729,14 +13778,12 @@ COG_COMPARISONS_CONTRAST = [
     Output("cog-comparison", "value"),
     Output("pangwas", "disabled"),
     Output("pangwas", "title"),
-    Input("table_pangenes", "virtualRowData"),
+    Input("table_pangenes-filtered", "data"),
     Input("specific_to", "value"),
-    State("table_pangenes", "rowData"),
     State("cog-comparison", "value"),
 )
-def toggle_subselection_buttons(v_all, specific_to, r_all, current):
-    rows_all = table_rows(v_all, r_all)
-    filtered = bool(r_all) and len(rows_all) < len(r_all)
+def toggle_subselection_buttons(filtered, specific_to, current):
+    filtered = bool(filtered)
     options = list(COG_COMPARISONS_DEFAULT)
     if specific_to:
         options.append({"label": "Genes respecting the PAV pattern vs all pangenes", "value": "pattern_vs_all"})
