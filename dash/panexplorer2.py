@@ -1462,7 +1462,7 @@ def load_project_preview(proj_title):
                                 html.Div([
                                     html.Label("Colorize PAV heatmap by:"),
                                     dcc.Dropdown(
-                                            ['Default presence/absence','Level of presence','Gene copy number','Organism','Continent','Country','Cluster assigned to sample', 'Reference genome','Core-genes','Strain-specific genes'],
+                                            ['Default presence/absence','Level of presence','Gene copy number','Organism','Continent','Country','Cluster assigned to sample', 'Reference genome','Core-genes and singletons'],
                                             id='colorizing',
                                             value = 'Default presence/absence',
                                             style={'width': '265px'},
@@ -4613,6 +4613,7 @@ def apply_selection_in_PAV(n_clicks, selected_cell, current_figure, metadata_tab
     df_selected = df2[selected1]
 
     df_selected.to_csv(tmp_dir + "/" + str(session) + ".selected_clusters.csv")
+    _set_default_gene_selection(session, False)
     dictionary_selected = gene_table_records(df_selected)
 
     ##########################################
@@ -6908,6 +6909,7 @@ def trigger_heavy_update(reference,ordering,colorizing,colorizing_labels,proj_ti
         df_selected = df_upset.loc[selected]
         df_selected = df2[selected]
         df_selected.to_csv(tmp_dir + "/" + str(session) + ".selected_clusters.csv")
+        _set_default_gene_selection(session, False)
         dictionary_selected = gene_table_records(df_selected)
 
 
@@ -6952,6 +6954,7 @@ def trigger_heavy_update(reference,ordering,colorizing,colorizing_labels,proj_ti
 
     else:
         core_df.to_csv(tmp_dir + "/" + str(session) + ".selected_clusters.csv")
+        _set_default_gene_selection(session, True)     # core-genes / singletons: not colored by default
         singletons_df.to_csv(tmp_dir + "/" + str(session) + ".selected_clusters_opposite.csv")
 
 
@@ -8779,6 +8782,23 @@ def _pav_bin_columns(z, cluster_names, max_columns=PAV_HEATMAP_MAX_COLUMNS, cont
 
 
 
+def _default_gene_selection_file(session):
+    return tmp_dir + "/" + str(session) + ".selected_clusters.default"
+
+
+def _set_default_gene_selection(session, is_default):
+    """Marks the selection of genes (selected_clusters*.csv) as the default one (core-genes / singletons,
+    not colored in the PAV heatmap) or as a PAV pattern chosen by the user (colored red / purple)."""
+    f = _default_gene_selection_file(session)
+    try:
+        if is_default:
+            open(f, "w").close()
+        elif os.path.exists(f):
+            os.remove(f)
+    except Exception as e:
+        logger.warning("Could not update %s: %s", f, e)
+
+
 def heatmap_PAV(proj_title,session,ordering,metadata_table,reference,colorizing_labels,cluster_search,bedfile,colorizing,highlight_button,
                 search_type='keyword', search_mode='highlight', search_combine='or', search_recluster=True, return_status=False,
                 chromosome=None):
@@ -8800,6 +8820,10 @@ def heatmap_PAV(proj_title,session,ordering,metadata_table,reference,colorizing_
     df_selected_opposite = pd.read_csv(tmp_dir + "/" + str(session) + ".selected_clusters_opposite.csv")
     list_clusters1 = df_selected["ClutserID"].tolist()
     list_clusters2 = df_selected_opposite["ClutserID"].tolist()
+    # default selection (core-genes / singletons): all present genes in green, unless the colouring
+    # "Core-genes and singletons" is chosen; a PAV pattern chosen by the user stays red / purple
+    pattern_selected = (len(list_clusters1) > 0
+                        and not os.path.exists(_default_gene_selection_file(session)))
 
 
     if not isinstance(cluster_search, str):
@@ -8855,7 +8879,7 @@ def heatmap_PAV(proj_title,session,ordering,metadata_table,reference,colorizing_
     zmax = 1
 
     dprint(cluster_search)
-    if colorizing == "Reference genome" or colorizing == "Core-genes" or colorizing == "Strain-specific genes" or search_highlight or (list_clusters1 is not None and len(list_clusters1) > 0):
+    if colorizing in ("Reference genome", "Core-genes", "Strain-specific genes", "Core-genes and singletons") or search_highlight or pattern_selected:
        colorscale = [[0, 'whitesmoke'], [0.67, 'teal'], [1, 'red']]
     else:
         colorscale = [[0, 'whitesmoke'],[0.5, 'whitesmoke'], [0.5, 'teal'], [1, 'teal']]
@@ -8942,6 +8966,17 @@ def heatmap_PAV(proj_title,session,ordering,metadata_table,reference,colorizing_
                 df2[sample] = np.where( (df2[sample] == 1),1,df2[sample])
             else:
                 df2[sample] = np.where( (df2[sample] == 1),0.67,df2[sample])
+    elif colorizing == "Core-genes and singletons":
+        # core-genes in red, singletons (genes of a single genome) in purple, other present genes in green
+        colorscale = [[0, 'whitesmoke'],[0.5, 'whitesmoke'], [0.5, 'teal'], [0.75, 'teal'], [0.75, 'purple'], [0.8, 'purple'], [0.8, 'red'], [1, 'red']]
+        ticktext.append("Presence")
+        tickval.append(0.67)
+        is_core = df2["sum"] == len(list_sp2)
+        is_singleton = df2["sum"] == 1
+        for sample in list_sp2:
+            present = df2[sample] == 1
+            df2[sample] = np.where(present & is_singleton, 0.76,
+                                   np.where(present & ~is_core, 0.67, df2[sample]))
     elif colorizing == "Core-genes":
         colorscale = [[0, 'whitesmoke'],[0.5, 'whitesmoke'], [0.5, 'teal'], [0.75, 'teal'], [0.75, 'red'], [1, 'red']]
         ticktext.append("Presence")
@@ -8960,7 +8995,7 @@ def heatmap_PAV(proj_title,session,ordering,metadata_table,reference,colorizing_
     ##############################################
     # get clusters specific to a subset of samples
     ##############################################
-    elif list_clusters1 is not None and len(list_clusters1) > 0 and not search_highlight:
+    elif pattern_selected and not search_highlight:
 
         colorscale = [[0, 'whitesmoke'],[0.5, 'whitesmoke'], [0.5, 'teal'], [0.75, 'teal'], [0.75, 'purple'], [0.8, 'purple'], [0.8, 'red'], [1, 'red']]
 
@@ -10341,6 +10376,7 @@ def show_cluster_with_combination(click_upset,click_singletons,session,current_l
     selected = (df_upset == mask).all(axis=1)
     df_selected = df2[selected]
     df_selected.to_csv(tmp_dir + "/" + str(session) + ".selected_clusters.csv")
+    _set_default_gene_selection(session, False)
     dictionary_selected = gene_table_records(df_selected)
 
     # clusters matching the opposite (inverse) pattern
