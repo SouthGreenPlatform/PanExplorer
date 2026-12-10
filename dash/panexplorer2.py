@@ -2281,38 +2281,60 @@ html.Div(id='genes-cog-results', style={'display': 'none'}, children=[
                     ]),  
                                                          
                     dcc.Tab(label='Macro-Synteny', style=tab_style, selected_style=tab_selected_style, children=[
+                      # the nested tab contents have a -10px margin inside an overflow:hidden parent: without this
+                      # padding the controls were cut on the left (2026-12-10)
+                      html.Div(style={'padding': '0 30px 0 30px'}, children=[
                         html.Div(id='macrosynteny_tab_content', children=[
                             html.Br(),
                             html.Div([
-                                html.Label('Chromosome: '),
+                                html.Label('Chromosome of the reference: '),
                                 dcc.Dropdown(
-                                            ['1','2','3','4','5','6','7','8','9','10','11','12'],
+                                            options=[],
                                             id='chromosome',
-                                            value = '1',
-                                            style={'width': '200px'},
+                                            value=None,
+                                            placeholder="Click on Display graphes",
+                                            clearable=False,
+                                            style={'width': '320px'},
                                             multi=False
                                         ),
-                            ], style={'display': 'inline-block', 'margin-right': '20px'}),
-                        ], style={"paddingLeft": "15px"}
-                        ),
+                            ], style={'display': 'inline-block', 'margin-right': '20px', 'verticalAlign': 'top'}),
+                            html.Div([
+                                html.Label("Minimum number of genes in a colinear block:"),
+                                dcc.Dropdown(
+                                            ['3','5','10','15','20','50'],
+                                            id='minimal_size_block',
+                                            value = '10',
+                                            clearable=False,
+                                            style={'width': '300px'},
+                                            multi=False
+                                        ),
+                            ], style={'display': 'inline-block', 'margin-right': '20px', 'verticalAlign': 'top'}),
+                            html.Div("The genes of the chosen chromosome of the reference (first row) are followed in the other "
+                                     "genomes: each row shows the chromosomes that carry them, ribbons are colinear blocks between "
+                                     "two consecutive genomes (crossed ribbons = inversions). Click on the middle of a ribbon to "
+                                     "list the genes of the block.",
+                                     style={'fontSize': '0.9em', 'color': '#555', 'marginTop': '8px'}),
+                        ]),
 
-                        
-                        html.Div([
-                            html.Label("Minimum number of genes in a colinear block to be displayed:"),
-                            dcc.Dropdown(
-                                        ['5','10','15','20'],
-                                        id='minimal_size_block',
-                                        value = '10',
-                                        style={'width': '300px'},
-                                        multi=False
-                                    ),
-                        ], style={'display': 'inline-block', 'margin-right': '20px'}),
-
-                        dcc.Loading(html.Div(id='clinker'),style={'width': '150vh', 'height': '200vh','padding': '15px'}),
-                        html.Br(),
-                        html.Br(),
-                        dcc.Loading(dcc.Graph(id='graph_macrosynteny',style={'width': '150vh', 'height': '100vh','padding': '15px'})),
-                        
+                        # explicit height (set from the figure by a clientside callback): otherwise the graph
+                        # came back with the default 450 px height after leaving and re-opening the tab
+                        dcc.Loading(dcc.Graph(id='graph_macrosynteny', config={'responsive': True},
+                                              style={'width': '100%', 'height': '450px'})),
+                        html.Div(id='macrosynteny_block_container', style={'display': 'none'}, children=[
+                            html.H5(id='macrosynteny_block_title', style={'marginTop': '10px'}),
+                            html.Div(id='macrosynteny_block_summary', style={'fontSize': '0.9em', 'color': '#555', 'marginBottom': '6px'}),
+                            dbc.Button("Download the genes of the block (CSV)", id='macrosynteny_block_download_btn',
+                                       size='sm', color='secondary', className='mb-2'),
+                            dag.AgGrid(id='macrosynteny_block_table', rowData=[], columnDefs=[],
+                                       defaultColDef={"sortable": True, "resizable": True, "filter": True},
+                                       csvExportParams={"fileName": "colinear_block_genes.csv"},
+                                       dashGridOptions={"animateRows": False},
+                                       style={"height": "400px", "width": "100%"}),
+                        ]),
+                        # Clinker view of the blocks shared by all the genomes removed (2026-12-10); the empty div
+                        # is kept because trigger_heavy_update / update_macrosynteny still have it as an output
+                        html.Div(id='clinker', style={'display': 'none'}),
+                      ]),
                         ]),
 
                 ]),
@@ -7317,85 +7339,27 @@ def trigger_heavy_update(reference,ordering,colorizing,colorizing_labels,proj_ti
     list_selected = list(dict.fromkeys(list_selected))
     
     df_matrix_filtered = df_matrix[list_selected]
-    df_core_genes = pd.merge(df_matrix_filtered, core_df, how='inner', on=['ClutserID', 'ClutserID']) 
-
-    df_core_genes.to_csv(tmp_dir + "/" + str(session) + ".core_genes.txt",sep="\t")
+    # (core_genes.txt and the copies of the .ptt in tmp/selection.<session> were only used by
+    # GetSyntenicBlocks.pl / Clinker, removed from the Macro-Synteny tab on 2026-12-10)
 
     list_selected.remove("ClutserID")
-    max_nb_strains_macrosynteny = 20
-    if len(list_selected) < max_nb_strains_macrosynteny:
-        max_nb_strains_macrosynteny = len(list_selected)
+    list_of_species_macrosyneny = [sp for sp in list_selected
+                                   if os.path.exists(directory+"/genomes/genomes/"+sp+".ptt")
+                                   and os.path.getsize(directory+"/genomes/genomes/"+sp+".ptt") > 0][:MACROSYNTENY_MAX_GENOMES]
 
-    selection_dir = tmp_dir+"/selection."+str(session)
-
-    try:
-        os.makedirs(selection_dir)
-        dprint(f"Nested directories '{selection_dir}' created successfully.")
-    except FileExistsError:
-        dprint(f"One or more directories in '{selection_dir}' already exist.")
-    except PermissionError:
-        print(f"Permission denied: Unable to create '{selection_dir}'.")
-    except Exception as e:
-        print(f"An error occurred: {e}")
-
-    c=0
-    list_of_species_macrosyneny = []
-    for sp in list_selected:
-        c+=1
-        if (c >=1 and c <=(max_nb_strains_macrosynteny)):
-            if validate_session_id(session) and os.path.exists(directory+"/genomes/genomes/"+sp+".ptt") and os.path.getsize(directory+"/genomes/genomes/"+sp+".ptt") > 0:
-                shutil.copy(directory+"/genomes/genomes/"+sp+".ptt", selection_dir)
-                list_of_species_macrosyneny.append(sp)
-
-    
-
-    if validate_session_id(session) and is_string_without_special_character(chromosome) and int(minimal_size_block):
-        synteny_prefix = tmp_dir + "/" + str(session) + ".syntenic_blocks.txt"
-        try:
-            import hashlib
-            with open(tmp_dir + "/" + str(session) + ".core_genes.txt", "rb") as fh:
-                core_genes_md5 = hashlib.md5(fh.read()).hexdigest()
-            synteny_cache_key = _shared_cache_key(
-                "synteny_v1", core_genes_md5, str(minimal_size_block), str(chromosome),
-                [_file_signature(directory + "/genomes/genomes/" + sp + ".ptt") for sp in list_of_species_macrosyneny],
-                _file_signature("GetSyntenicBlocks.pl"))
-        except Exception as e:
-            logger.warning("No shared cache for the syntenic blocks: %s", e)
-            synteny_cache_key = None
-        if synteny_cache_key and _shared_cache_restore(synteny_cache_key, synteny_prefix):
-            logger.warning("Syntenic blocks reused (shared cache): GetSyntenicBlocks.pl not run")
-        else:
-            subprocess.run(
-                ["perl" , "GetSyntenicBlocks.pl", selection_dir, tmp_dir + "/" + str(session) + ".core_genes.txt", synteny_prefix, str(minimal_size_block), str(chromosome)],
-                check=True
-            )
-            if synteny_cache_key:
-                _shared_cache_store(synteny_cache_key, synteny_prefix,
-                                    [f[len(synteny_prefix):] for f in sorted(glob.glob(glob.escape(synteny_prefix) + "*"))])
-
-    # add the prefix haplo to indexes
-    #haplotype_freq_df.index = [f"haplo{i+1}" for i in range(len(haplotype_freq_df))]
-
-    with open("assets/clinker."+str(session)+".html", "w") as out:
-        subprocess.run(
-            ["cat" , "assets/clinker_template.part1.html", tmp_dir + "/" + str(session) + ".syntenic_blocks.txt.clinker.json", "assets/clinker_template.part2.html"],
-            stdout=out,
-            check=True
-        )
-
-    clinker = html.Iframe(src="assets/clinker."+str(session)+".html",style={"height": "2000px", "width": "100%"}),
-
-    df_macrosynteny = pd.read_csv(tmp_dir + "/" + str(session) + ".syntenic_blocks.txt",sep=',')
-    list_of_species_macrosyneny = df_macrosynteny.columns.tolist()
-    list_of_species_macrosyneny.remove("num_block")
-    list_of_species_macrosyneny.remove("Unnamed: 0")
+    # inputs of the macro-synteny callbacks (chromosome list, change of chromosome without Display graphes)
     graph_macrosynteny = go.Figure()
-    if not df_macrosynteny.empty:
-        graph_macrosynteny = px.parallel_coordinates(df_macrosynteny,color="num_block",
-                                dimensions=list_of_species_macrosyneny,
-                                #color_continuous_scale=px.colors.diverging.Tealrose,
-                                #color_continuous_midpoint=2
-                                )
+    clinker = html.Div()
+    try:
+        _macro_save_inputs(session, directory, reference, list(list_of_species_macrosyneny), df_matrix_filtered)
+        macro_options, macro_default = macrosynteny_chromosome_options(session)
+        if chromosome not in [o["value"] for o in macro_options]:
+            chromosome = macro_default
+        graph_macrosynteny = compute_macrosynteny_figure(session, chromosome, minimal_size_block)
+        _macro_mark_displayed(session, chromosome, minimal_size_block)
+    except Exception as e:
+        logger.warning("Macro-synteny not computed: %s", e)
+        graph_macrosynteny = _macro_empty_figure("Macro-synteny could not be computed (see the logs).")
 
     _timer.step("macrosynteny")
     ##############################################################################################
@@ -9539,6 +9503,610 @@ def update_MLVA(submit_vntr, selected, v_rows, rows, session):
     graph_mlva.update_yaxes(tickmode="linear")
     return graph_mlva
 
+
+
+############################################################################################
+# Macro-synteny (2026-12-10): one chromosome of the reference followed in all the genomes
+# (ribbons between consecutive genomes, "riparian" plot) + chromosome list of the reference.
+# Inputs written by trigger_heavy_update: <tmp>/<session>.macrosynteny.json (genomes, reference,
+# directory) and <tmp>/<session>.macrosynteny_matrix.tsv (ClutserID + gene ids of the genomes).
+############################################################################################
+MACROSYNTENY_MAX_GENOMES = 20
+MACROSYNTENY_MAX_GAP = 10              # max distance (in gene ranks) between two consecutive anchors of a block
+MACROSYNTENY_MAX_COPIES = 5            # clusters with more copies in a genome are ignored (paralog families)
+MACROSYNTENY_MAX_CHROMS_PER_GENOME = 40
+MACROSYNTENY_ALL = "all"
+MACROSYNTENY_NB_COLORS = 12            # colour bins along the chosen chromosome of the reference
+MACROSYNTENY_MAX_REF_CHROMS = 100      # fragmented assemblies: only the largest sequences of the reference
+
+
+def _macro_ref_chromosomes(ref, lengths):
+    """Chromosomes of the reference proposed in the list: natural order (chr1, chr2...) when there are few of
+    them, otherwise (contigs / scaffolds) the MACROSYNTENY_MAX_REF_CHROMS largest ones, largest first."""
+    if len(lengths) <= 50:
+        return sorted(lengths, key=lambda c: _chrom_sort_key(_macro_chrom_key(ref, c)))
+    return sorted(lengths, key=lambda c: -lengths[c])[:MACROSYNTENY_MAX_REF_CHROMS]
+
+
+def _macro_norm_id(value):
+    """Gene id normalised as in init_dataframes ("|" -> "_", ":" removed)."""
+    return str(value).strip().replace("|", "_").replace(":", "")
+
+
+@lru_cache(maxsize=64)
+def _macro_read_ptt_cached(ptt_file, mtime, size):
+    genes, lengths, order = {}, {}, []
+    with open(ptt_file, encoding="utf-8", errors="replace") as fh:
+        ncols = None
+        for line in fh:
+            fields = line.rstrip("\r\n").split("\t")
+            if ncols is None:
+                if fields and fields[0].strip() == "Location":
+                    ncols = len(fields)
+                continue
+            if len(fields) < 4 or ".." not in fields[0]:
+                continue
+            try:
+                start, end = (int(x) for x in fields[0].split("..")[:2])
+            except ValueError:
+                continue
+            if start > end:
+                start, end = end, start
+            chrom = fields[ncols - 1].strip() if len(fields) >= ncols else ""
+            if not chrom or chrom == "-":
+                chrom = "1"
+            if chrom not in lengths:
+                lengths[chrom] = 0
+                order.append(chrom)
+            lengths[chrom] = max(lengths[chrom], end)
+            strand = fields[1].strip() if len(fields) > 1 else "+"
+            for idx in (3, 5, 4):           # PID, Synonym (locus_tag), Gene
+                if idx < len(fields):
+                    gid = fields[idx].strip()
+                    if gid and gid != "-":
+                        genes.setdefault(_macro_norm_id(gid), (chrom, start, end, strand))
+    return genes, lengths, order
+
+
+def _macro_read_ptt(ptt_file):
+    """({gene id: (chromosome, start, end, strand)}, {chromosome: length}, [chromosomes in file order])
+    from a .ptt: bacterial .ptt (2 title lines before the header) or .ptt made from a GFF (header first).
+    Chromosome = last column (block_id); ids from PID, Synonym and Gene."""
+    st = os.stat(ptt_file)
+    return _macro_read_ptt_cached(ptt_file, st.st_mtime, st.st_size)
+
+
+def _macro_chrom_key(genome, chrom):
+    """Comparable chromosome name between genomes: "chr01", "1" and "<genome>1" (bacterial block_id) -> "1"."""
+    c = str(chrom)
+    g = str(genome)
+    if g and c.startswith(g) and len(c) > len(g):
+        c = c[len(g):]
+    return _chrom_key(c)
+
+
+def _macro_paths(session):
+    return (tmp_dir + "/" + str(session) + ".macrosynteny.json",
+            tmp_dir + "/" + str(session) + ".macrosynteny_matrix.tsv")
+
+
+def _macro_save_inputs(session, directory, reference, genomes, df_matrix_filtered):
+    """Called by trigger_heavy_update: what the macro-synteny callbacks need afterwards."""
+    json_file, matrix_file = _macro_paths(session)
+    genomes = [g for g in genomes if os.path.exists(directory + "/genomes/genomes/" + g + ".ptt")]
+    if reference in genomes:
+        genomes.remove(reference)
+    if reference and os.path.exists(directory + "/genomes/genomes/" + str(reference) + ".ptt"):
+        genomes.insert(0, reference)
+    genomes = genomes[:MACROSYNTENY_MAX_GENOMES]
+    cols = ["ClutserID"] + [g for g in genomes if g in df_matrix_filtered.columns]
+    df_matrix_filtered[cols].to_csv(matrix_file, sep="\t", index=False)
+    with open(json_file, "w") as fh:
+        json.dump({"directory": directory, "reference": reference, "genomes": cols[1:]}, fh)
+
+
+def _macro_load_inputs(session):
+    json_file, matrix_file = _macro_paths(session)
+    if not session or not os.path.exists(json_file) or not os.path.exists(matrix_file):
+        return None
+    with open(json_file) as fh:
+        return json.load(fh)
+
+
+def macrosynteny_chromosome_options(session):
+    """Options / default value of the chromosome list (chromosomes of the reference, natural order)."""
+    info = _macro_load_inputs(session)
+    if not info or not info.get("genomes"):
+        return [], None
+    ref = info["genomes"][0]
+    _, lengths, _ = _macro_read_ptt(info["directory"] + "/genomes/genomes/" + ref + ".ptt")
+    chroms = _macro_ref_chromosomes(ref, lengths)
+    options = [{"label": str(c), "value": str(c)} for c in chroms]
+    if len(chroms) > 1:
+        options.insert(0, {"label": "All chromosomes", "value": MACROSYNTENY_ALL})
+    default = chroms[0] if chroms else None
+    return options, default
+
+
+def _macro_anchors(info, matrix_file):
+    """{genome: {cluster: (chrom, start, end, strand)}} (first copy of each cluster found in the .ptt)."""
+    matrix = pd.read_csv(matrix_file, sep="\t", dtype=str)
+    anchors = {}
+    for g in info["genomes"]:
+        if g not in matrix.columns:
+            continue
+        genes, _, _ = _macro_read_ptt(info["directory"] + "/genomes/genomes/" + g + ".ptt")
+        d = {}
+        for cluster, cell in zip(matrix["ClutserID"].values, matrix[g].values):
+            if not isinstance(cell, str) or cell in ("-", ""):
+                continue
+            ids = cell.split(",")
+            if len(ids) > MACROSYNTENY_MAX_COPIES:
+                continue
+            for gid in ids:
+                rec = genes.get(_macro_norm_id(gid))
+                if rec:
+                    d[cluster] = rec + (gid.strip(),)
+                    break
+        anchors[g] = d
+    return anchors
+
+
+def _macro_blocks(anch_a, anch_b, clusters, min_size, gap=MACROSYNTENY_MAX_GAP):
+    """Colinear blocks between two genomes: chains of shared clusters, consecutive in A (rank gap <= gap)
+    whose partners in B are on one chromosome, in the same direction, with a rank gap <= gap.
+    Returns dicts (chrom_a, a_start, a_end, chrom_b, b_start, b_end, orientation, clusters)."""
+    shared = [c for c in clusters if c in anch_a and c in anch_b]
+    if not shared:
+        return []
+    # ranks of the genes within their chromosome, in each genome
+    def ranks(anch):
+        order = sorted(shared, key=lambda c: (anch[c][0], anch[c][1]))
+        r, prev, i = {}, None, 0
+        for c in order:
+            if anch[c][0] != prev:
+                prev, i = anch[c][0], 0
+            r[c] = i
+            i += 1
+        return r
+    ra, rb = ranks(anch_a), ranks(anch_b)
+    order_a = sorted(shared, key=lambda c: (anch_a[c][0], ra[c]))
+    blocks, open_blocks = [], []
+    for c in order_a:
+        ca, cb = anch_a[c][0], anch_b[c][0]
+        still_open = []
+        for blk in open_blocks:
+            if blk["chrom_a"] != ca or ra[c] - blk["last_a"] > gap:
+                blocks.append(blk)
+            else:
+                still_open.append(blk)
+        open_blocks = still_open
+        best = None
+        for blk in open_blocks:
+            if blk["chrom_b"] != cb:
+                continue
+            d = rb[c] - blk["last_b"]
+            if d == 0 or abs(d) > gap:
+                continue
+            direction = 1 if d > 0 else -1
+            if blk["dir"] not in (0, direction):
+                continue
+            if best is None or (len(blk["clusters"]), -abs(d)) > (len(best["clusters"]), -abs(rb[c] - best["last_b"])):
+                best = blk
+        if best is None:
+            best = {"chrom_a": ca, "chrom_b": cb, "dir": 0, "clusters": []}
+            open_blocks.append(best)
+        elif best["dir"] == 0:
+            best["dir"] = 1 if rb[c] > best["last_b"] else -1
+        best["clusters"].append(c)
+        best["last_a"], best["last_b"] = ra[c], rb[c]
+    blocks.extend(open_blocks)
+    result = []
+    for blk in blocks:
+        cl = blk["clusters"]
+        if len(cl) < min_size:
+            continue
+        result.append({
+            "chrom_a": blk["chrom_a"], "chrom_b": blk["chrom_b"],
+            "a_start": min(anch_a[c][1] for c in cl), "a_end": max(anch_a[c][2] for c in cl),
+            "b_start": min(anch_b[c][1] for c in cl), "b_end": max(anch_b[c][2] for c in cl),
+            "orientation": -1 if blk["dir"] < 0 else 1, "clusters": cl})
+    return result
+
+
+def _macro_empty_figure(message):
+    fig = go.Figure()
+    fig.add_annotation(text=message, showarrow=False, x=0.5, y=0.5, xref="paper", yref="paper",
+                       font=dict(size=15))
+    fig.update_layout(xaxis=dict(visible=False), yaxis=dict(visible=False), plot_bgcolor="white", height=300)
+    return fig
+
+
+def _macro_ribbon(xa1, xa2, xb1, xb2, ya, yb, n=12):
+    """Closed polygon of a curved ribbon from [xa1, xa2] at ya to [xb1, xb2] at yb."""
+    xs, ys = [], []
+    for i in range(n + 1):
+        t = i / n
+        s = 3 * t * t - 2 * t * t * t
+        xs.append(xa1 + (xb1 - xa1) * s)
+        ys.append(ya + (yb - ya) * t)
+    for i in range(n, -1, -1):
+        t = i / n
+        s = 3 * t * t - 2 * t * t * t
+        xs.append(xa2 + (xb2 - xa2) * s)
+        ys.append(ya + (yb - ya) * t)
+    xs.append(xs[0])
+    ys.append(ys[0])
+    return xs, ys
+
+
+def compute_macrosynteny_figure(session, chromosome, min_size):
+    """Riparian plot: the reference at the top, then the other genomes; ribbons = colinear blocks between
+    two consecutive genomes. With one chromosome of the reference, only its genes are followed, and each
+    genome shows the chromosomes that carry them (chr1 of the reference -> chr1 of the others + translocations)."""
+    info = _macro_load_inputs(session)
+    if not info or len(info.get("genomes", [])) < 2:
+        return _macro_empty_figure("Macro-synteny needs at least 2 genomes with gene positions (.ptt): click on Display graphes.")
+    try:
+        min_size = max(2, int(min_size))
+    except (TypeError, ValueError):
+        min_size = 10
+    genomes = info["genomes"]
+    ref = genomes[0]
+    anchors = _macro_anchors(info, _macro_paths(session)[1])
+    genomes = [g for g in genomes if anchors.get(g)]
+    if ref not in genomes or len(genomes) < 2:
+        return _macro_empty_figure("No gene of the matrix found in the .ptt files of the genomes.")
+    lengths = {g: _macro_read_ptt(info["directory"] + "/genomes/genomes/" + g + ".ptt")[1] for g in genomes}
+
+    single = chromosome not in (None, "", MACROSYNTENY_ALL)
+    ref_anch = anchors[ref]
+    if single:
+        if chromosome not in lengths[ref]:
+            return _macro_empty_figure("Chromosome %s not found in the reference %s." % (chromosome, ref))
+        clusters = {c for c, rec in ref_anch.items() if rec[0] == chromosome}
+        chrom_len = max(lengths[ref][chromosome], 1)
+    else:
+        clusters = set()
+        for g in genomes:
+            clusters.update(anchors[g].keys())
+    if not clusters:
+        return _macro_empty_figure("No gene cluster on chromosome %s of the reference." % chromosome)
+
+    # colour of a block: position along the chosen chromosome / chromosome of the reference
+    ref_chroms = _macro_ref_chromosomes(ref, lengths[ref])
+    palette = px.colors.qualitative.Plotly + px.colors.qualitative.Dark24 + px.colors.qualitative.Light24
+    chrom_colors = {c: palette[i % len(palette)] for i, c in enumerate(ref_chroms)}
+    bin_colors = px.colors.sample_colorscale("Turbo", [i / max(1, MACROSYNTENY_NB_COLORS - 1)
+                                                        for i in range(MACROSYNTENY_NB_COLORS)])
+    grey = "#B0B0B0"
+
+    def block_color(cl):
+        recs = [ref_anch[c] for c in cl if c in ref_anch]
+        if not recs:
+            return grey, "not in the reference"
+        if single:
+            pos = sorted(r[1] for r in recs)[len(recs) // 2]
+            k = min(MACROSYNTENY_NB_COLORS - 1, int(pos / chrom_len * MACROSYNTENY_NB_COLORS))
+            return bin_colors[k], "%s:%.1f Mb" % (chromosome, pos / 1e6)
+        counts = {}
+        for r in recs:
+            counts[r[0]] = counts.get(r[0], 0) + 1
+        best = max(counts, key=counts.get)
+        return chrom_colors.get(best, grey), str(best)
+
+    # blocks between consecutive genomes, chromosomes shown in each row
+    rows = [genomes[0]]
+    if single:
+        visible = {ref: [chromosome]}
+    else:
+        used = {ref_anch[x][0] for x in clusters if x in ref_anch}
+        visible = {ref: [c for c in ref_chroms if c in used][:MACROSYNTENY_MAX_CHROMS_PER_GENOME]}
+    pair_blocks = []
+    for ga, gb in zip(genomes[:-1], genomes[1:]):
+        blocks = [b for b in _macro_blocks(anchors[ga], anchors[gb], clusters, min_size)
+                  if b["chrom_a"] in visible.get(ga, [])]
+        weight = {}
+        for b in blocks:
+            weight[b["chrom_b"]] = weight.get(b["chrom_b"], 0) + len(b["clusters"])
+        kept = sorted(weight, key=weight.get, reverse=True)[:MACROSYNTENY_MAX_CHROMS_PER_GENOME]
+        blocks = [b for b in blocks if b["chrom_b"] in kept]
+        visible[gb] = kept
+        rows.append(gb)
+        pair_blocks.append(blocks)
+        if not kept:
+            break
+
+    # x layout: chromosomes end to end (Mb); order of a row = mean position of the links from the row above
+    gap = 0.03 * max(sum(lengths[g][c] for c in visible[g]) for g in rows if visible.get(g)) / 1e6
+    xstart = {}
+
+    def place(g, order):
+        x = 0.0
+        for c in order:
+            xstart[(g, c)] = x
+            x += lengths[g][c] / 1e6 + gap
+        return x - gap if order else 0.0
+
+    widths = {ref: place(ref, visible[ref])}
+    for i, blocks in enumerate(pair_blocks):
+        ga, gb = rows[i], rows[i + 1]
+        pos = {}
+        for b in blocks:
+            xa = xstart[(ga, b["chrom_a"])] + (b["a_start"] + b["a_end"]) / 2e6
+            w = len(b["clusters"])
+            s, n = pos.get(b["chrom_b"], (0.0, 0))
+            pos[b["chrom_b"]] = (s + xa * w, n + w)
+        order = sorted(visible[gb], key=lambda c: pos[c][0] / pos[c][1] if c in pos else 1e12)
+        visible[gb] = order
+        widths[gb] = place(gb, order)
+    maxw = max(widths.values()) or 1.0
+    shift = {g: (maxw - widths[g]) / 2 for g in rows}
+
+    def xpos(g, c, p):
+        return shift[g] + xstart[(g, c)] + p / 1e6
+
+    fig = go.Figure()
+    bar = 0.07
+    # ribbons, one trace per colour
+    by_color, hover_x, hover_y, hover_t, hover_k = {}, [], [], [], []
+    saved_blocks = []
+    for i, blocks in enumerate(pair_blocks):
+        ga, gb = rows[i], rows[i + 1]
+        ya, yb = -i - bar, -(i + 1) + bar
+        anch_a, anch_b = anchors[ga], anchors[gb]
+        for b in blocks:
+            # one chromosome: the block is cut where the colour (position on the reference) changes,
+            # so that the gradient of the reference chromosome can be followed through the genomes
+            pieces = [b["clusters"]]
+            if single:
+                pieces, prev = [], None
+                for c in sorted(b["clusters"], key=lambda c: anch_a[c][1]):
+                    k = block_color([c])[0]
+                    if k != prev:
+                        pieces.append([])
+                        prev = k
+                    pieces[-1].append(c)
+            for cl in pieces:
+                xa1 = xpos(ga, b["chrom_a"], min(anch_a[c][1] for c in cl))
+                xa2 = xpos(ga, b["chrom_a"], max(anch_a[c][2] for c in cl))
+                xb1 = xpos(gb, b["chrom_b"], min(anch_b[c][1] for c in cl))
+                xb2 = xpos(gb, b["chrom_b"], max(anch_b[c][2] for c in cl))
+                if b["orientation"] < 0:
+                    xb1, xb2 = xb2, xb1
+                xs, ys = _macro_ribbon(xa1, xa2, xb1, xb2, ya, yb)
+                color, label = block_color(cl)
+                lx, ly = by_color.setdefault((color, label if not single else ""), ([], []))
+                lx.extend(xs + [None])
+                ly.extend(ys + [None])
+            xa1, xa2 = xpos(ga, b["chrom_a"], b["a_start"]), xpos(ga, b["chrom_a"], b["a_end"])
+            xb1, xb2 = xpos(gb, b["chrom_b"], b["b_start"]), xpos(gb, b["chrom_b"], b["b_end"])
+            color, label = block_color(b["clusters"])
+            key = len(saved_blocks)
+            saved_blocks.append({"genome_a": ga, "genome_b": gb, "chrom_a": b["chrom_a"], "chrom_b": b["chrom_b"],
+                                 "a_start": b["a_start"], "a_end": b["a_end"], "b_start": b["b_start"],
+                                 "b_end": b["b_end"], "orientation": b["orientation"], "reference_label": label,
+                                 "genes": [[c] + list(anch_a[c][:5]) + list(anch_b[c][:5])
+                                           + list(ref_anch[c][:5] if c in ref_anch else [None] * 5)
+                                           for c in sorted(b["clusters"], key=lambda c: anch_a[c][1])]})
+            # several clickable points across the middle of the ribbon (the filled areas are not clickable)
+            npts = 7
+            for k in range(npts):
+                f = (k + 0.5) / npts
+                hover_x.append(((xa1 + (xa2 - xa1) * f) + (xb1 + (xb2 - xb1) * f)) / 2)
+                hover_y.append((ya + yb) / 2)
+                hover_k.append(key)
+            text = "%s %s: %.2f-%.2f Mb<br>%s %s: %.2f-%.2f Mb<br>%d genes%s<br>reference: %s<br><i>click for the genes</i>" % (
+                ga, b["chrom_a"], b["a_start"] / 1e6, b["a_end"] / 1e6,
+                gb, b["chrom_b"], b["b_start"] / 1e6, b["b_end"] / 1e6,
+                len(b["clusters"]), " (inverted)" if b["orientation"] < 0 else "", label)
+            hover_t.extend([text] * npts)
+    label_rank = {c: i for i, c in enumerate(ref_chroms)}
+    for (color, label), (xs, ys) in sorted(by_color.items(), key=lambda kv: label_rank.get(kv[0][1], 10 ** 6)):
+        fig.add_trace(go.Scatter(x=xs, y=ys, mode="lines", fill="toself", fillcolor=color,
+                                 line=dict(width=0.5, color=color), opacity=0.55, hoverinfo="skip",
+                                 name=label or "blocks", showlegend=bool(label)))
+    fig.add_trace(go.Scatter(x=hover_x, y=hover_y, mode="markers", marker=dict(size=14, opacity=0),
+                             hovertext=hover_t, hoverinfo="text", customdata=hover_k, showlegend=False,
+                             name="macrosynteny_blocks"))
+    try:
+        with open(tmp_dir + "/" + str(session) + ".macrosynteny.blocks.json", "w") as fh:
+            json.dump({"chromosome": chromosome, "min_size": min_size, "blocks": saved_blocks}, fh)
+    except OSError as e:
+        logger.warning("Blocks of the macro-synteny not saved: %s", e)
+    # chromosomes
+    lab_x, lab_y, lab_t = [], [], []
+    for i, g in enumerate(rows):
+        for c in visible.get(g, []):
+            x0, x1 = xpos(g, c, 0), xpos(g, c, lengths[g][c])
+            fig.add_shape(type="rect", x0=x0, x1=x1, y0=-i - bar, y1=-i + bar,
+                          fillcolor="#4D4D4D", line=dict(width=0), layer="above")
+            lab_x.append((x0 + x1) / 2)
+            lab_y.append(-i + bar + 0.04)
+            lab_t.append(str(c))
+    fig.add_trace(go.Scatter(x=lab_x, y=lab_y, mode="text", text=lab_t, textposition="top center",
+                             textfont=dict(size=10), hoverinfo="skip", showlegend=False))
+    nb = sum(len(b) for b in pair_blocks)
+    if nb == 0:
+        return _macro_empty_figure("No colinear block of at least %d genes%s: decrease the minimum number of genes per block." % (
+            min_size, " on %s" % chromosome if single else ""))
+    if single:
+        title = "Macro-synteny of chromosome %s of %s (%d genes) — %d colinear blocks of ≥ %d genes" % (
+            chromosome, ref, len(clusters), nb, min_size)
+    else:
+        title = "Macro-synteny (all chromosomes of %s) — %d colinear blocks of ≥ %d genes" % (ref, nb, min_size)
+    fig.update_layout(
+        title=title, plot_bgcolor="white", height=max(350, 110 * len(rows) + 120),
+        xaxis=dict(title="Position (Mb)", showgrid=False, zeroline=False),
+        yaxis=dict(tickvals=[-i for i in range(len(rows))], ticktext=rows, showgrid=False, zeroline=False,
+                   range=[-(len(rows) - 1) - 0.4, 0.45]),
+        legend=dict(title="Chromosome of the reference") if not single else dict(),
+        margin=dict(l=20, r=20, t=60, b=40), hovermode="closest")
+    if single:
+        # colour bar of the positions along the chromosome
+        fig.add_trace(go.Scatter(x=[None], y=[None], mode="markers", showlegend=False, hoverinfo="skip",
+                                 marker=dict(colorscale="Turbo", cmin=0, cmax=chrom_len / 1e6, color=[0],
+                                             colorbar=dict(title="Position on<br>%s (Mb)" % chromosome,
+                                                           thickness=12, len=0.6))))
+    return fig
+
+
+def _macro_mark_displayed(session, chromosome, min_size):
+    try:
+        with open(tmp_dir + "/" + str(session) + ".macrosynteny.displayed", "w") as fh:
+            json.dump({"chromosome": chromosome, "min_size": str(min_size)}, fh)
+    except OSError:
+        pass
+
+
+def _macro_is_displayed(session, chromosome, min_size):
+    try:
+        with open(tmp_dir + "/" + str(session) + ".macrosynteny.displayed") as fh:
+            d = json.load(fh)
+        return d.get("chromosome") == chromosome and d.get("min_size") == str(min_size)
+    except (OSError, ValueError):
+        return False
+
+
+# chromosome list of the reference, filled after each Display graphes
+@app.callback(
+    Output('chromosome', 'options'),
+    Output('chromosome', 'value'),
+    Input('current_session', 'value'),
+    State('chromosome', 'value'),
+    prevent_initial_call=True
+)
+def sync_macrosynteny_chromosome(session, current_value=None):
+    if not session or not validate_session_id(session):
+        raise PreventUpdate
+    options, default = macrosynteny_chromosome_options(session)
+    values = [o["value"] for o in options]
+    value = current_value if current_value in values else default
+    return options, value
+
+
+# height of the graph = height of the figure (the graph is responsive in width)
+app.clientside_callback(
+    """function(fig) {
+        var h = (fig && fig.layout && fig.layout.height) ? fig.layout.height : 450;
+        return {'width': '100%', 'height': h + 'px'};
+    }""",
+    Output('graph_macrosynteny', 'style'),
+    Input('graph_macrosynteny', 'figure'),
+)
+
+
+def _macro_block_rows(session, key):
+    """Title, summary, columnDefs and rows of the genes of a colinear block (click on the macro-synteny)."""
+    with open(tmp_dir + "/" + str(session) + ".macrosynteny.blocks.json") as fh:
+        blocks = json.load(fh)["blocks"]
+    b = blocks[int(key)]
+    info = _macro_load_inputs(session) or {}
+    ref = (info.get("genomes") or [""])[0]
+    products = {}
+    cog_file = tmp_dir + "/" + str(session) + ".merged_with_cog.csv"
+    if os.path.exists(cog_file):
+        try:
+            prod = pd.read_csv(cog_file, usecols=lambda c: c in ("ClutserID", "Product", "COG"), dtype=str)
+            for row in prod.itertuples(index=False):
+                products[str(getattr(row, "ClutserID"))] = (getattr(row, "Product", "") if "Product" in prod.columns else "",
+                                                             getattr(row, "COG", "") if "COG" in prod.columns else "")
+        except Exception as e:
+            logger.warning("Products of the clusters not read: %s", e)
+    ga, gb = b["genome_a"], b["genome_b"]
+    show_ref = ref not in (ga, gb)
+    rows = []
+    for g in b["genes"]:
+        c = str(g[0])
+        prod, cog = products.get(c, ("", ""))
+        row = {"Cluster": c,
+               "gene_a": g[5], "pos_a": "%s:%d-%d (%s)" % (g[1], g[2], g[3], g[4]),
+               "gene_b": g[10], "pos_b": "%s:%d-%d (%s)" % (g[6], g[7], g[8], g[9])}
+        if show_ref:
+            row["gene_ref"] = g[15] or ""
+            row["pos_ref"] = "%s:%d-%d (%s)" % (g[11], g[12], g[13], g[14]) if g[11] is not None else ""
+        row["COG"] = "" if str(cog) == "nan" else cog
+        row["Product"] = "" if str(prod) == "nan" else prod
+        rows.append(row)
+    columns = list(rows[0].keys()) if rows else []
+    headers = {"gene_a": "Gene " + ga, "pos_a": "Position " + ga, "gene_b": "Gene " + gb, "pos_b": "Position " + gb,
+               "gene_ref": "Gene " + ref + " (reference)", "pos_ref": "Position " + ref + " (reference)"}
+    column_defs = [{"field": c, "headerName": headers.get(c, c)} for c in columns]
+    if column_defs:
+        column_defs[0]["pinned"] = "left"
+    title = "Colinear block: %s %s ↔ %s %s" % (ga, b["chrom_a"], gb, b["chrom_b"])
+    summary = "%d genes — %s %s: %.3f-%.3f Mb — %s %s: %.3f-%.3f Mb%s — reference: %s" % (
+        len(rows), ga, b["chrom_a"], b["a_start"] / 1e6, b["a_end"] / 1e6, gb, b["chrom_b"],
+        b["b_start"] / 1e6, b["b_end"] / 1e6, " — inverted" if b["orientation"] < 0 else "", b["reference_label"])
+    return title, summary, column_defs, rows
+
+
+@app.callback(
+    Output('macrosynteny_block_container', 'style'),
+    Output('macrosynteny_block_title', 'children'),
+    Output('macrosynteny_block_summary', 'children'),
+    Output('macrosynteny_block_table', 'columnDefs'),
+    Output('macrosynteny_block_table', 'rowData'),
+    Input('graph_macrosynteny', 'clickData'),
+    State('current_session', 'value'),
+    prevent_initial_call=True
+)
+def show_macrosynteny_block(click, session):
+    if not click or not session or not validate_session_id(session):
+        raise PreventUpdate
+    try:
+        key = click["points"][0].get("customdata")
+    except (KeyError, IndexError, TypeError):
+        raise PreventUpdate
+    if key is None:
+        raise PreventUpdate
+    try:
+        title, summary, column_defs, rows = _macro_block_rows(session, key)
+    except Exception as e:
+        logger.warning("Genes of the colinear block not found: %s", e)
+        raise PreventUpdate
+    return {'display': 'block'}, title, summary, column_defs, rows
+
+
+# a new figure (chromosome / size / Display graphes) hides the details of the previous block
+@app.callback(
+    Output('macrosynteny_block_container', 'style', allow_duplicate=True),
+    Input('graph_macrosynteny', 'figure'),
+    prevent_initial_call=True
+)
+def hide_macrosynteny_block(_fig):
+    return {'display': 'none'}
+
+
+@app.callback(
+    Output('macrosynteny_block_table', 'exportDataAsCsv'),
+    Input('macrosynteny_block_download_btn', 'n_clicks'),
+    prevent_initial_call=True
+)
+def download_macrosynteny_block(n_clicks):
+    return bool(n_clicks)
+
+
+# change of chromosome / block size without clicking on Display graphes
+@app.callback(
+    Output('graph_macrosynteny', 'figure', allow_duplicate=True),
+    Output('clinker', 'children', allow_duplicate=True),
+    Input('chromosome', 'value'),
+    Input('minimal_size_block', 'value'),
+    State('current_session', 'value'),
+    prevent_initial_call=True
+)
+def update_macrosynteny(chromosome, min_size, session):
+    if not session or not validate_session_id(session) or not chromosome:
+        raise PreventUpdate
+    if _macro_is_displayed(session, chromosome, min_size):
+        raise PreventUpdate
+    info = _macro_load_inputs(session)
+    if not info:
+        raise PreventUpdate
+    fig = compute_macrosynteny_figure(session, chromosome, min_size)
+    _macro_mark_displayed(session, chromosome, min_size)
+    return fig, no_update
 
 
 def _merge_with_gene_positions(matrix_df, positions_list, key_col):
