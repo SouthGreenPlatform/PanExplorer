@@ -10655,8 +10655,8 @@ def _update_clustering_impl(n_run, n_recalc, v1, r1, method, parameter, session,
     try:
         analyze_pav_matrix(input_file=filtered_file, distance_output=prefix + ".genome_distance.tsv",
                            cluster_output=prefix + ".clusters.tsv", pcoa_output=prefix + ".pcoa_coordinates.tsv",
-                           newick_output=prefix + ".pav_jaccard_tree.nwk", pcoa_plot=prefix + ".pcoa.pdf",
-                           dendrogram_plot=prefix + ".dendrogram.pdf", cluster_distance_threshold=parameter,
+                           newick_output=prefix + ".pav_jaccard_tree.nwk", pcoa_plot=None,
+                           dendrogram_plot=None, cluster_distance_threshold=parameter,  # PDF not used (matplotlib: several s)
                            clustering_method="average", criterion=method,
                            # same method as the PanExplorer workflow (R/heatmap.R): Manhattan distance +
                            # hclust "ward.D"; leaves in the order of the genomes of the PAV matrix
@@ -11758,8 +11758,8 @@ def _update_clustering_segments_impl(n_run, n_recalc, v1, r1, method, parameter,
             cluster_output=prefix + ".clusters.tsv",
             pcoa_output=prefix + ".pcoa_coordinates.tsv",
             newick_output=prefix + ".pav_jaccard_tree.nwk",
-            pcoa_plot=prefix + ".pcoa.pdf",
-            dendrogram_plot=prefix + ".dendrogram.pdf",
+            pcoa_plot=None,          # PDF not used (matplotlib: several s)
+            dendrogram_plot=None,
             cluster_distance_threshold=parameter,
             clustering_method="average",
             criterion=method,
@@ -14068,7 +14068,10 @@ def build_pav_haplotype_network(matrix_file, clusters_file, session, out_prefix,
     if not os.path.exists(matrix_file) or not os.path.exists(clusters_file):
         return "", ""
     matrix = pd.read_csv(matrix_file, sep="\t", index_col=0)
-    binary = (matrix.apply(pd.to_numeric, errors="coerce").fillna(0) > 0).astype(int)
+    # converted in one block (a column-by-column apply takes ~10 s on 50,000 genes)
+    _num = pd.to_numeric(pd.Series(matrix.to_numpy().ravel()), errors="coerce").to_numpy(dtype=float)
+    binary = pd.DataFrame((np.nan_to_num(_num.reshape(matrix.shape)) > 0).astype(int),
+                          index=matrix.index, columns=matrix.columns)
     df_clusters = pd.read_csv(clusters_file, sep="\t")
     clusters = {str(k): f"Cluster {v}" for k, v in zip(df_clusters["strain"], df_clusters["HierarchicalClustering"])}
     # same colors as in the PCoA and the tree (colors of the cluster numbers)

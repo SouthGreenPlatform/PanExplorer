@@ -372,19 +372,24 @@ def analyze_pav_matrix(
 
     # Check that all values are 0 or 1.
     #unique_values = set(df.values.flatten())
-    values = df.values.flatten()
+    if all(pd.api.types.is_numeric_dtype(t) for t in df.dtypes):
+        # fast path (usual case): numeric matrix, missing values = NaN
+        arr = df.to_numpy(dtype=float)
+        unique_values = set(np.unique(arr[~np.isnan(arr)]).tolist())
+    else:
+        values = df.values.flatten()
 
-    # Ignorer les valeurs manquantes, les chaînes vides,
-    # les espaces et les chaînes "na"
-    values = [
-        v for v in values
-        if not (
-            pd.isna(v)
-            or (isinstance(v, str) and v.strip().lower() in {"", "na", "nan"})
-        )
-    ]
+        # Ignorer les valeurs manquantes, les chaînes vides,
+        # les espaces et les chaînes "na"
+        values = [
+            v for v in values
+            if not (
+                pd.isna(v)
+                or (isinstance(v, str) and v.strip().lower() in {"", "na", "nan"})
+            )
+        ]
 
-    unique_values = set(values)
+        unique_values = set(values)
 
     # metric "jaccard": binary PAV matrix; other scipy metrics (e.g. "hamming" = categorical
     # distance, "cityblock" = Manhattan) can be used on numeric matrices (e.g. repeat numbers)
@@ -408,7 +413,8 @@ def analyze_pav_matrix(
     # Convert the matrix to boolean.
     # This is appropriate for presence/absence data.
     if metric == "jaccard":
-        X = df.astype(bool)
+        # one block (DataFrame.astype goes column by column: ~2 s on 50,000 genes); same result
+        X = pd.DataFrame(df.to_numpy().astype(bool), index=df.index, columns=df.columns)
     else:
         X = df.apply(pd.to_numeric, errors="coerce").astype(float)
 
@@ -423,9 +429,13 @@ def analyze_pav_matrix(
     ordination = "PCoA"
     if r_hclust_method:
         print(f"Calculating {tree_metric} distances...")
-        X_tree = (df.apply(pd.to_numeric, errors="coerce").fillna(0) > 0).astype(int) \
-            if metric == "jaccard" else X.fillna(0)
-        tree_condensed = pdist(X_tree.values, metric=tree_metric)
+        if metric == "jaccard":
+            # 0/1 matrix, converted in one block (a column-by-column apply takes ~10 s on 50,000 genes)
+            num = pd.to_numeric(pd.Series(df.to_numpy().ravel()), errors="coerce").to_numpy(dtype=float)
+            X_tree = (np.nan_to_num(num.reshape(df.shape)) > 0).astype(np.uint8)
+        else:
+            X_tree = X.fillna(0).to_numpy(dtype=float)
+        tree_condensed = pdist(X_tree, metric=tree_metric)
         jaccard_condensed = tree_condensed
         jaccard_square = squareform(tree_condensed)
         distance_df = pd.DataFrame(jaccard_square, index=df.index, columns=df.index)
