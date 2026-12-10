@@ -5851,8 +5851,31 @@ def _segments_chromosome_choice(gfa_file, reference, requested=None):
     options = [{"label": "All chromosomes", "value": "all"}] + [{"label": c, "value": c} for c in chroms]
     if requested == "all" or requested in chroms:
         return options, requested, True
-    # default: first chromosome (whatever the size of the graph)
+    # default: first chromosome (whatever the size of the graph), unless the chromosome names are
+    # specific to each genome (contigs of bacteria: "genomeA1", "genomeA2"...): all chromosomes then
+    if not _segments_chromosome_names_shared(gfa_file, reference, chroms[0]):
+        return options, "all", True
     return options, chroms[0], True
+
+
+def _segments_chromosome_names_shared(gfa_file, reference, chromosome):
+    """True if every other genome of the GFA has a chromosome of the same name (after _chrom_key) as this
+    chromosome of the reference (e.g. chr1 / Chr01 / 1 in plant genomes). Otherwise (genome-specific contig
+    names of bacteria), the segments of this chromosome of the reference are searched in the whole
+    sequence of the other genomes (7th argument "reference" of generateNodePAVfromGFA.pl)."""
+    if not chromosome or chromosome == "all":
+        return True
+    try:
+        chroms_by_genome = _gfa_chromosomes(gfa_file)
+    except Exception:
+        return True
+    key = _chrom_key(chromosome)
+    for genome, chroms in chroms_by_genome.items():
+        if str(genome) == str(reference):
+            continue
+        if key not in {_chrom_key(c) for c in chroms}:
+            return False
+    return True
 
 
 def _segments_choice_file(session, reference):
@@ -6135,6 +6158,9 @@ def _build_segments_outputs(directory, session, reference, list_sp2, specific_to
             "" if chromosome == "all" else str(chromosome),
             _segments_min_length_arg(min_length_request, len(list_sp2))
         ]
+        if chromosome != "all" and not _segments_chromosome_names_shared(gfa_file, reference, chromosome):
+            # chromosome filter on the reference only: other genomes taken whole
+            cmd_args.append("reference")
         dprint(cmd_args)
         seg_prefix = f"{tmp_dir}/{session}.{reference}.segments"
         seg_cache_key = _shared_cache_key("segments_v2", _file_signature(gfa_file), str(reference), list(list_sp2),
@@ -6232,7 +6258,8 @@ def _build_segments_outputs(directory, session, reference, list_sp2, specific_to
         z_original = pd.DataFrame(columns=[])
         if not df_pav_node.empty:
             transposed_df_pav_node = df_pav_node[list_strains].transpose()
-            df_ordered = transposed_df_pav_node.loc[list_sp2]
+            # genomes without any path in the analysed region are absent from the file: 0
+            df_ordered = transposed_df_pav_node.reindex(list_sp2).fillna(0)
             z_original = df_ordered.values
 
         # Transformation symlog
@@ -6302,8 +6329,13 @@ def _build_segments_outputs(directory, session, reference, list_sp2, specific_to
             )
 
 
-        df_upset_segments = pd.read_csv(f"{tmp_dir}/{session}.{reference}.segments.node_pav.binary.csv",index_col=0)
-        upset_plot_segments = build_upset_plot(df_upset_segments, 'Upset plot of segments/nodes across genomes (only top 30 intersections are displayed)','Segments')
+        try:
+            df_upset_segments = pd.read_csv(f"{tmp_dir}/{session}.{reference}.segments.node_pav.binary.csv",index_col=0)
+            df_upset_segments = df_upset_segments.reindex(columns=list_sp2).fillna(0).astype(int)
+            upset_plot_segments = build_upset_plot(df_upset_segments, 'Upset plot of segments/nodes across genomes (only top 30 intersections are displayed)','Segments')
+        except Exception as e:
+            logger.warning("Upset plot of segments not built: %s", e)
+            upset_plot_segments = None
         
 	    #graph_gfa2.update_layout(width=600,margin=dict(r=10))
             #graph_gfa2.update_yaxes(tickmode="linear")

@@ -10,6 +10,8 @@ my $reference = $ARGV[1];
 my $output_basename = $ARGV[2];
 my $list_individuals = $ARGV[3]; # comma-separated list of individuals to include, if empty include all
 my $chromosome = $ARGV[4];       # optional: chromosome of the reference to analyse (empty or "all" = all chromosomes)
+my $chromosome_scope = $ARGV[6]; # optional: "reference" = the chromosome filter applies to the reference only (contig names
+                                 # specific to each genome, e.g. bacteria); other genomes are taken whole
 my $min_length_arg = $ARGV[5];   # optional: minimal size of the segments kept (bp): a number, or "auto:N" = the
                                  # smallest threshold among @auto_thresholds keeping at most N segments (default: 100)
 my @auto_thresholds = (10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000);
@@ -79,7 +81,8 @@ while(<GFA>) {
         if ($genome eq $reference && $min_length_mode eq "auto") {
             push(@all_reference_paths, [$chrom, $path_nodes]);
         }
-        if ($selected_key ne "" && chrom_key($chrom) ne $selected_key) {
+        if ($selected_key ne "" && chrom_key($chrom) ne $selected_key
+            && !(defined $chromosome_scope && $chromosome_scope eq "reference" && $genome ne $reference)) {
             # only the selected chromosome
             next;
         }
