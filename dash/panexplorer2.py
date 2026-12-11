@@ -2310,6 +2310,28 @@ html.Div(id='genes-cog-results', style={'display': 'none'}, children=[
                                             multi=False
                                         ),
                             ], style={'display': 'inline-block', 'margin-right': '20px', 'verticalAlign': 'top'}),
+                            html.Div([
+                                html.Label("Order of the genomes (the reference stays on top): "),
+                                html.Div([
+                                    dcc.Dropdown(
+                                        options=[
+                                            {'label': 'As in the matrix', 'value': 'matrix'},
+                                            {'label': 'By similarity (closest genomes side by side)', 'value': 'similarity'},
+                                            {'label': 'By similarity to the reference', 'value': 'reference'},
+                                            {'label': 'Alphabetical', 'value': 'alpha'},
+                                        ],
+                                        id='macrosynteny_order_mode', value=None, clearable=True,
+                                        placeholder="Sort the genomes…",
+                                        style={'width': '330px'}),
+                                ], style={'display': 'inline-block', 'verticalAlign': 'top', 'marginRight': '10px'}),
+                                html.Div([
+                                    dcc.Dropdown(id='macrosynteny_genome_order', options=[], value=[], multi=True,
+                                                 placeholder="Genomes displayed, from top to bottom"),
+                                ], style={'display': 'inline-block', 'verticalAlign': 'top', 'width': 'calc(100% - 350px)', 'minWidth': '300px'}),
+                                html.Div("Remove a genome (×) to hide it, then pick it again in the list to put it at the end: "
+                                         "the genomes are drawn in the order of this list.",
+                                         style={'fontSize': '0.85em', 'color': '#777', 'marginTop': '3px'}),
+                            ], style={'marginTop': '10px'}),
                             html.Div("The genes of the chosen chromosome of the reference (first row) are followed in the other "
                                      "genomes: each row shows the chromosomes that carry them, ribbons are colinear blocks between "
                                      "two consecutive genomes (crossed ribbons = inversions). Click on the middle of a ribbon to "
@@ -9756,7 +9778,43 @@ def _macro_ribbon(xa1, xa2, xb1, xb2, ya, yb, n=12):
     return xs, ys
 
 
-def compute_macrosynteny_figure(session, chromosome, min_size):
+def _macro_default_order(info):
+    """Genomes under the reference, in the order of the matrix."""
+    return list(info.get("genomes", [])[1:])
+
+
+def macrosynteny_sorted_genomes(session, mode):
+    """Order of the genomes under the reference: 'matrix', 'alpha', 'reference' (decreasing share of gene clusters
+    with the reference) or 'similarity' (chain: each genome followed by the closest remaining one, starting from
+    the reference; Jaccard index on the presence of the clusters)."""
+    info = _macro_load_inputs(session)
+    if not info:
+        return []
+    ref, others = info["genomes"][0], _macro_default_order(info)
+    if mode == "alpha":
+        return sorted(others, key=str.lower)
+    if mode not in ("reference", "similarity"):
+        return others
+    matrix = pd.read_csv(_macro_paths(session)[1], sep="\t", dtype=str)
+    pres = {g: set(matrix.loc[matrix[g].notna() & (matrix[g] != "-") & (matrix[g] != ""), "ClutserID"])
+            for g in [ref] + others if g in matrix.columns}
+
+    def jaccard(a, b):
+        u = len(pres.get(a, set()) | pres.get(b, set()))
+        return len(pres.get(a, set()) & pres.get(b, set())) / u if u else 0.0
+
+    if mode == "reference":
+        return sorted(others, key=lambda g: -jaccard(ref, g))
+    order, last, left = [], ref, list(others)
+    while left:
+        nxt = max(left, key=lambda g: jaccard(last, g))
+        order.append(nxt)
+        left.remove(nxt)
+        last = nxt
+    return order
+
+
+def compute_macrosynteny_figure(session, chromosome, min_size, order=None):
     """Riparian plot: the reference at the top, then the other genomes; ribbons = colinear blocks between
     two consecutive genomes. With one chromosome of the reference, only its genes are followed, and each
     genome shows the chromosomes that carry them (chr1 of the reference -> chr1 of the others + translocations)."""
@@ -9769,6 +9827,11 @@ def compute_macrosynteny_figure(session, chromosome, min_size):
         min_size = 10
     genomes = info["genomes"]
     ref = genomes[0]
+    if order is not None:
+        # order chosen by the user (genomes under the reference; the missing ones are hidden)
+        genomes = [ref] + [g for g in order if g in genomes and g != ref]
+        if len(genomes) < 2:
+            return _macro_empty_figure("Choose at least one genome to compare with the reference.")
     anchors = _macro_anchors(info, _macro_paths(session)[1])
     genomes = [g for g in genomes if anchors.get(g)]
     if ref not in genomes or len(genomes) < 2:
@@ -9833,7 +9896,10 @@ def compute_macrosynteny_figure(session, chromosome, min_size):
         if not kept:
             break
 
-    # x layout: chromosomes end to end (Mb); order of a row = mean position of the links from the row above
+    # x layout: chromosomes end to end (Mb). The reference keeps its natural order; in the other rows each
+    # chromosome is placed at the median position, on the reference, of its genes (robust to translocations,
+    # and the same rule for all the rows, so that the order does not drift from row to row), and drawn
+    # reversed (label "(rev.)") when its genes are mostly in the reverse order of the reference (2026-12-11)
     gap = 0.03 * max(sum(lengths[g][c] for c in visible[g]) for g in rows if visible.get(g)) / 1e6
     xstart = {}
 
@@ -9845,22 +9911,72 @@ def compute_macrosynteny_figure(session, chromosome, min_size):
         return x - gap if order else 0.0
 
     widths = {ref: place(ref, visible[ref])}
-    for i, blocks in enumerate(pair_blocks):
-        ga, gb = rows[i], rows[i + 1]
-        pos = {}
-        for b in blocks:
-            xa = xstart[(ga, b["chrom_a"])] + (b["a_start"] + b["a_end"]) / 2e6
-            w = len(b["clusters"])
-            s, n = pos.get(b["chrom_b"], (0.0, 0))
-            pos[b["chrom_b"]] = (s + xa * w, n + w)
-        order = sorted(visible[gb], key=lambda c: pos[c][0] / pos[c][1] if c in pos else 1e12)
-        visible[gb] = order
-        widths[gb] = place(gb, order)
+    ref_visible = set(visible[ref])
+    refx = {c: xstart[(ref, rec[0])] + (rec[1] + rec[2]) / 2e6
+            for c, rec in ref_anch.items() if c in clusters and rec[0] in ref_visible}
+    flipped = set()
+    for g in rows[1:]:
+        wanted = set(visible.get(g, []))
+        per_chrom = {}
+        for c, rec in anchors[g].items():
+            if rec[0] in wanted and c in refx:
+                per_chrom.setdefault(rec[0], []).append((refx[c], rec[1], ref_anch[c][0]))
+        # each chromosome goes with the reference chromosome that shares most of its genes; for each reference
+        # chromosome, its main homologue (most genes) comes first in the group, the smaller pieces (translocations,
+        # unplaced contigs) on its left or right according to where their genes are on the reference
+        info = {}
+        for chrom, pts in per_chrom.items():
+            counts = {}
+            for p in pts:
+                counts[p[2]] = counts.get(p[2], 0) + 1
+            main = max(counts, key=counts.get)
+            xs = sorted(p[0] for p in pts if p[2] == main)
+            info[chrom] = (main, counts[main], xs)
+        main_homologue = {}
+        for chrom, (main, n, xs) in info.items():
+            if main not in main_homologue or n > info[main_homologue[main]][1]:
+                main_homologue[main] = chrom
+        ref_rank = {c: k for k, c in enumerate(visible[ref])}
+        keys = {}
+        for chrom, (main, n, xs) in info.items():
+            median = xs[len(xs) // 2]
+            mh = main_homologue[main]
+            if mh == chrom:
+                side = 1
+            else:
+                mxs = info[mh][2]
+                side = 0 if median < mxs[len(mxs) // 4] else 2
+            keys[chrom] = (ref_rank.get(main, 10 ** 6), side, median)
+        for chrom, pts in per_chrom.items():
+            main = info[chrom][0]
+            # orientation, measured on the genes of the main reference chromosome only
+            sub = [(p[0], p[1]) for p in pts if p[2] == main]
+            if len(sub) >= 5:
+                rho = pd.Series([p[0] for p in sub]).rank().corr(pd.Series([p[1] for p in sub]).rank())
+                if rho == rho and rho < -0.3:
+                    flipped.add((g, chrom))
+        visible[g] = sorted(visible.get(g, []), key=lambda c: (c not in keys, keys.get(c, (0, 0, 0)),
+                                                               _chrom_sort_key(_macro_chrom_key(g, c))))
+        widths[g] = place(g, visible[g])
     maxw = max(widths.values()) or 1.0
     shift = {g: (maxw - widths[g]) / 2 for g in rows}
 
     def xpos(g, c, p):
+        if (g, c) in flipped:
+            p = lengths[g][c] - p
         return shift[g] + xstart[(g, c)] + p / 1e6
+
+    def span(g, c, p1, p2):
+        a, b = xpos(g, c, p1), xpos(g, c, p2)
+        return (a, b) if a <= b else (b, a)
+
+    def drawn_orientation(b):
+        o = b["orientation"]
+        if (ga, b["chrom_a"]) in flipped:
+            o = -o
+        if (gb, b["chrom_b"]) in flipped:
+            o = -o
+        return o
 
     fig = go.Figure()
     bar = 0.07
@@ -9884,19 +10000,19 @@ def compute_macrosynteny_figure(session, chromosome, min_size):
                         prev = k
                     pieces[-1].append(c)
             for cl in pieces:
-                xa1 = xpos(ga, b["chrom_a"], min(anch_a[c][1] for c in cl))
-                xa2 = xpos(ga, b["chrom_a"], max(anch_a[c][2] for c in cl))
-                xb1 = xpos(gb, b["chrom_b"], min(anch_b[c][1] for c in cl))
-                xb2 = xpos(gb, b["chrom_b"], max(anch_b[c][2] for c in cl))
-                if b["orientation"] < 0:
+                xa1, xa2 = span(ga, b["chrom_a"], min(anch_a[c][1] for c in cl), max(anch_a[c][2] for c in cl))
+                xb1, xb2 = span(gb, b["chrom_b"], min(anch_b[c][1] for c in cl), max(anch_b[c][2] for c in cl))
+                if drawn_orientation(b) < 0:
                     xb1, xb2 = xb2, xb1
                 xs, ys = _macro_ribbon(xa1, xa2, xb1, xb2, ya, yb)
                 color, label = block_color(cl)
                 lx, ly = by_color.setdefault((color, label if not single else ""), ([], []))
                 lx.extend(xs + [None])
                 ly.extend(ys + [None])
-            xa1, xa2 = xpos(ga, b["chrom_a"], b["a_start"]), xpos(ga, b["chrom_a"], b["a_end"])
-            xb1, xb2 = xpos(gb, b["chrom_b"], b["b_start"]), xpos(gb, b["chrom_b"], b["b_end"])
+            xa1, xa2 = span(ga, b["chrom_a"], b["a_start"], b["a_end"])
+            xb1, xb2 = span(gb, b["chrom_b"], b["b_start"], b["b_end"])
+            if drawn_orientation(b) < 0:
+                xb1, xb2 = xb2, xb1
             color, label = block_color(b["clusters"])
             key = len(saved_blocks)
             saved_blocks.append({"genome_a": ga, "genome_b": gb, "chrom_a": b["chrom_a"], "chrom_b": b["chrom_b"],
@@ -9934,14 +10050,14 @@ def compute_macrosynteny_figure(session, chromosome, min_size):
     lab_x, lab_y, lab_t = [], [], []
     for i, g in enumerate(rows):
         for c in visible.get(g, []):
-            x0, x1 = xpos(g, c, 0), xpos(g, c, lengths[g][c])
+            x0, x1 = span(g, c, 0, lengths[g][c])
             fig.add_shape(type="rect", x0=x0, x1=x1, y0=-i - bar, y1=-i + bar,
                           fillcolor="#4D4D4D", line=dict(width=0), layer="above")
             lab_x.append((x0 + x1) / 2)
             lab_y.append(-i + bar + 0.04)
-            lab_t.append(str(c))
+            lab_t.append(str(c) + (" (rev.)" if (g, c) in flipped else ""))
     fig.add_trace(go.Scatter(x=lab_x, y=lab_y, mode="text", text=lab_t, textposition="top center",
-                             textfont=dict(size=10), hoverinfo="skip", showlegend=False))
+                             textfont=dict(size=9), hoverinfo="skip", showlegend=False))
     nb = sum(len(b) for b in pair_blocks)
     if nb == 0:
         return _macro_empty_figure("No colinear block of at least %d genes%s: decrease the minimum number of genes per block." % (
@@ -9967,19 +10083,28 @@ def compute_macrosynteny_figure(session, chromosome, min_size):
     return fig
 
 
-def _macro_mark_displayed(session, chromosome, min_size):
+def _macro_order_key(session, order):
+    if order is None:
+        info = _macro_load_inputs(session) or {}
+        order = _macro_default_order(info)
+    return list(order)
+
+
+def _macro_mark_displayed(session, chromosome, min_size, order=None):
     try:
         with open(tmp_dir + "/" + str(session) + ".macrosynteny.displayed", "w") as fh:
-            json.dump({"chromosome": chromosome, "min_size": str(min_size)}, fh)
+            json.dump({"chromosome": chromosome, "min_size": str(min_size),
+                       "order": _macro_order_key(session, order)}, fh)
     except OSError:
         pass
 
 
-def _macro_is_displayed(session, chromosome, min_size):
+def _macro_is_displayed(session, chromosome, min_size, order=None):
     try:
         with open(tmp_dir + "/" + str(session) + ".macrosynteny.displayed") as fh:
             d = json.load(fh)
-        return d.get("chromosome") == chromosome and d.get("min_size") == str(min_size)
+        return (d.get("chromosome") == chromosome and d.get("min_size") == str(min_size)
+                and d.get("order") == _macro_order_key(session, order))
     except (OSError, ValueError):
         return False
 
@@ -9999,6 +10124,45 @@ def sync_macrosynteny_chromosome(session, current_value=None):
     values = [o["value"] for o in options]
     value = current_value if current_value in values else default
     return options, value
+
+
+# genomes under the reference (order of the rows): after each Display graphes, the previous order is kept
+# if it only contains genomes of the new selection
+@app.callback(
+    Output('macrosynteny_genome_order', 'options'),
+    Output('macrosynteny_genome_order', 'value'),
+    Input('current_session', 'value'),
+    State('macrosynteny_genome_order', 'value'),
+    prevent_initial_call=True
+)
+def sync_macrosynteny_genome_order(session, current_order=None):
+    if not session or not validate_session_id(session):
+        raise PreventUpdate
+    info = _macro_load_inputs(session)
+    if not info:
+        return [], []
+    others = _macro_default_order(info)
+    options = [{"label": g, "value": g} for g in others]
+    if current_order and all(g in others for g in current_order):
+        return options, current_order
+    return options, others
+
+
+@app.callback(
+    Output('macrosynteny_genome_order', 'value', allow_duplicate=True),
+    Output('macrosynteny_order_mode', 'value'),
+    Input('macrosynteny_order_mode', 'value'),
+    State('current_session', 'value'),
+    prevent_initial_call=True
+)
+def sort_macrosynteny_genomes(mode, session):
+    if not mode or not session or not validate_session_id(session):
+        raise PreventUpdate
+    order = macrosynteny_sorted_genomes(session, mode)
+    if not order:
+        raise PreventUpdate
+    # the list works as a menu of actions: emptied after use, so that the same sort can be applied again
+    return order, None
 
 
 # height of the graph = height of the figure (the graph is responsive in width)
@@ -10109,19 +10273,20 @@ def download_macrosynteny_block(n_clicks):
     Output('clinker', 'children', allow_duplicate=True),
     Input('chromosome', 'value'),
     Input('minimal_size_block', 'value'),
+    Input('macrosynteny_genome_order', 'value'),
     State('current_session', 'value'),
     prevent_initial_call=True
 )
-def update_macrosynteny(chromosome, min_size, session):
+def update_macrosynteny(chromosome, min_size, order, session):
     if not session or not validate_session_id(session) or not chromosome:
         raise PreventUpdate
-    if _macro_is_displayed(session, chromosome, min_size):
+    if _macro_is_displayed(session, chromosome, min_size, order):
         raise PreventUpdate
     info = _macro_load_inputs(session)
     if not info:
         raise PreventUpdate
-    fig = compute_macrosynteny_figure(session, chromosome, min_size)
-    _macro_mark_displayed(session, chromosome, min_size)
+    fig = compute_macrosynteny_figure(session, chromosome, min_size, order)
+    _macro_mark_displayed(session, chromosome, min_size, order)
     return fig, no_update
 
 
