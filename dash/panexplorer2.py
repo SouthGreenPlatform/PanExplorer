@@ -11568,10 +11568,44 @@ def build_geo_pie_clusters(session, clusters_path=None, map_id="geo_pie_clusters
         for c in all_clusters
     ]
 
+    # choice Countries / GPS coordinates also above this map (synchronized with the project map)
+    mode_control = ""
+    if has_gps_coordinates(df_metadata.to_dict("records")):
+        mode_control = html.Div([
+            html.Small("Locate genomes by: ", style={"color": "grey", "marginRight": "6px"}),
+            dcc.RadioItems(
+                id={"type": "pie_map_location_mode", "index": map_id},
+                options=[{"label": " Countries", "value": MAP_MODE_COUNTRY},
+                         {"label": " GPS coordinates", "value": MAP_MODE_GPS}],
+                value=location_mode, inline=True,
+                labelStyle={"marginRight": "14px", "fontSize": "0.9em"},
+            ),
+            html.Small(" (genomes without GPS coordinates: centre of their country)" if location_mode == MAP_MODE_GPS else "",
+                       style={"color": "grey"}),
+        ], style={"display": "flex", "alignItems": "center", "justifyContent": "center", "marginBottom": "6px"})
+
     return html.Div([
+        mode_control,
         geo_map,
         html.Div(legend_items, style={"marginTop": "10px", "display": "flex", "flexWrap": "wrap", "gap": "4px", "justifyContent": "center"}),
     ])
+
+
+@app.callback(
+    Output("map_location_mode", "value", allow_duplicate=True),
+    Input({"type": "pie_map_location_mode", "index": ALL}, "value"),
+    State("map_location_mode", "value"),
+    prevent_initial_call=True
+)
+def sync_pie_map_location_mode(values, current):
+    """Choice Countries / GPS made above a pie-chart map (genes, segments, SNPs tabs): applied to all
+    the maps through the radio buttons of the project map (which redraws every map)."""
+    if not ctx.triggered_id or not ctx.triggered:
+        raise PreventUpdate
+    value = ctx.triggered[0].get("value")
+    if value not in (MAP_MODE_COUNTRY, MAP_MODE_GPS) or value == current:
+        raise PreventUpdate   # map re-drawn with the current choice
+    return value
 
 
 
