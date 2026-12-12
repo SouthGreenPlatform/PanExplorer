@@ -267,6 +267,112 @@ def clean_country(value):
         return value
     return str(value).split(":", 1)[0].strip()
 
+
+def _year_text(value):
+    """2019.0 / 2019 / '2019.0' -> '2019' ; other values (e.g. '2018/2019') unchanged ; NaN kept."""
+    if value is None:
+        return value
+    if isinstance(value, float):
+        if np.isnan(value):
+            return value
+        return str(int(value)) if value.is_integer() else str(value)
+    if isinstance(value, (int, np.integer)):
+        return str(int(value))
+    text = str(value).strip()
+    if re.fullmatch(r"-?\d+\.0+", text):
+        return text.split(".", 1)[0]
+    return text
+
+
+def fix_metadata_years(df):
+    """pandas reads a year column with empty cells as float (2019.0): years are shown as text ('2019')
+    in every metadata table read by the application (columns whose name contains 'year')."""
+    try:
+        for col in df.columns:
+            if "year" in str(col).lower():
+                df[col] = df[col].map(_year_text).astype(object)
+    except Exception as e:
+        logger.warning(f"fix_metadata_years: {e}")
+    return df
+
+
+MAP_MODE_COUNTRY = "country"
+MAP_MODE_GPS = "gps"
+
+
+def _float_or_none(value):
+    try:
+        if value is None:
+            return None
+        v = float(str(value).strip())
+        return None if np.isnan(v) else v
+    except (TypeError, ValueError):
+        return None
+
+
+def genome_gps(row):
+    """(lat, lon) of a genome from the Latitude / Longitude columns of metadata.xls
+    (or the old 'GPS_coordinates' column 'lat,lon'), None if missing or invalid."""
+    lat, lon = _float_or_none(row.get("Latitude")), _float_or_none(row.get("Longitude"))
+    if (lat is None or lon is None) and row.get("GPS_coordinates") is not None:
+        parts = str(row.get("GPS_coordinates")).replace(";", ",").split(",")
+        if len(parts) == 2:
+            lat, lon = _float_or_none(parts[0]), _float_or_none(parts[1])
+    if lat is None or lon is None or not (-90 <= lat <= 90) or not (-180 <= lon <= 180):
+        return None
+    return lat, lon
+
+
+def has_gps_coordinates(rows):
+    return any(genome_gps(r) for r in rows or [])
+
+
+@lru_cache(maxsize=1024)
+def _country_latlng(country):
+    try:
+        lat, lon = CountryInfo(country).latlng()[:2]
+        return float(lat), float(lon)
+    except Exception:
+        return None
+
+
+def map_location(row, mode):
+    """Where a genome is drawn on the maps: (key, label, lat, lon, exact) or None.
+    mode 'gps': GPS coordinates (rounded to 3 decimals, ~100 m) when known, otherwise the centre of the
+    country (exact=False) ; mode 'country': centre of the country."""
+    country = clean_country(row.get("Country"))
+    country = "" if country is None or str(country).lower() in ("", "nan", "none", "unknown") else str(country)
+    if mode == MAP_MODE_GPS:
+        gps = genome_gps(row)
+        if gps:
+            lat, lon = round(gps[0], 3), round(gps[1], 3)
+            coords = f"{lat:.3f}, {lon:.3f}"
+            return f"g:{lat:.3f},{lon:.3f}", (f"{country} ({coords})" if country else coords), lat, lon, True
+    if not country:
+        return None
+    latlng = _country_latlng(country)
+    if not latlng:
+        return None
+    label = country if mode != MAP_MODE_GPS else f"{country} (no GPS coordinates: centre of the country)"
+    return "c:" + country, label, latlng[0], latlng[1], mode != MAP_MODE_GPS
+
+
+def map_mode_control(has_gps, value=None):
+    """Radio buttons 'Locate genomes by: Countries / GPS coordinates' (hidden when no GPS coordinates)."""
+    return html.Div([
+        html.Small("Locate genomes by: ", style={"color": "grey", "marginRight": "6px"}),
+        dcc.RadioItems(
+            id="map_location_mode",
+            options=[{"label": " Countries", "value": MAP_MODE_COUNTRY},
+                     {"label": " GPS coordinates", "value": MAP_MODE_GPS}],
+            value=value or (MAP_MODE_GPS if has_gps else MAP_MODE_COUNTRY),
+            inline=True,
+            labelStyle={"marginRight": "14px", "fontSize": "0.9em"},
+        ),
+    ], id="map_location_mode_container",
+        style={"display": "flex", "alignItems": "center", "justifyContent": "center", "marginBottom": "4px"}
+        if has_gps else {"display": "none"})
+
 # Constants
 METADATA_PREVIEW_ROWS = 500
 DEFAULT_COLORS = colors
@@ -1138,7 +1244,7 @@ def load_project_preview(proj_title):
         return html.Div([html.H6(proj["title"]), html.P("Aucun metadata.xls dans ce projet.")])
     # read metadata (first 500 rows for safety)
     try:
-        df = pd.read_csv(meta_path, sep="\t", nrows=500)
+        df = fix_metadata_years(pd.read_csv(meta_path, sep="\t", nrows=500))
         df["Country"] = (
             df["Country"]
             .fillna("")
@@ -1176,7 +1282,9 @@ def load_project_preview(proj_title):
     list_lat = df_country['lat'].tolist()
     markers = []
     panel_map = ""
-    if len(list_lat) > 1:
+    project_has_gps = has_gps_coordinates(df.to_dict("records"))
+    map_mode_placed = False
+    if len(list_lat) > 1 or project_has_gps:
         for _, row in df_country.iterrows():
 
             radius = 5 + 20 * (row["count"] / max_strains) ** 0.5
@@ -1214,7 +1322,10 @@ def load_project_preview(proj_title):
                                                             [
                                                                 dbc.CardBody(
                                                                     [
-                                                                        html.Small("Click on a country to deselect (or select again) all its genomes.", style={"color": "grey"}),
+                                                                        map_mode_control(project_has_gps),
+                                                                        html.Small("Click on a marker to deselect (or select again) all its genomes."
+                                                                                   + (" Blue-outlined markers: genomes without GPS coordinates, placed at the centre of their country." if project_has_gps else ""),
+                                                                                   style={"color": "grey"}),
                                                                         map
                                                                     ],
                                                                     style={"textAlign": "center", "display": "flex", "flexDirection": "column", "height": "100%"}
@@ -1226,6 +1337,7 @@ def load_project_preview(proj_title):
     if AGGRID_AVAILABLE:
         
         
+        map_mode_placed = bool(panel_map)
         records = df.to_dict("records")
         stats = genome_assembly_stats(path, [str(r.get("Strain name")) for r in records])
         for i, r in enumerate(records):
@@ -1337,6 +1449,9 @@ def load_project_preview(proj_title):
         dcc.Input(id='current_session', type='hidden'),
         
     )
+    if not map_mode_placed:
+        # always in the layout: used by the maps of the analyses (pie charts of the clusters / populations)
+        children.append(html.Div(map_mode_control(project_has_gps), style={"display": "none"}))
     if df["Strain name"].duplicated().any():
          children.append(
             dbc.Alert("Warning: 'Strain name' column contains duplicates. This may cause issues with the heatmap and projections. Consider making sure each strain has a unique name in the metadata.", color="warning")
@@ -3916,16 +4031,17 @@ app.clientside_callback(
     Output('geo_pie_clusters', 'children'),
     Input('table_clustering_assignation', 'rowData'),
     Input('tab2', 'value'),
+    Input('map_location_mode', 'value'),
     State('current_session', 'value'),
 )
-def update_geo_pie_clusters(rowData, tab_value, session):
+def update_geo_pie_clusters(rowData, tab_value, location_mode, session):
     dprint("recalculate map...")
     dprint(tab_value)
     dprint(rowData)
 
     if not rowData:
         return html.Div("Clustering not computed yet.", style={"padding": "20px"})
-    return build_geo_pie_clusters(session)
+    return build_geo_pie_clusters(session, location_mode=location_mode)
 
 
 
@@ -8235,7 +8351,7 @@ def display_selected_hit(hit_id, viz_type, hits_data, output_dir):
 def pca(dimension_pca,colorizing_pca,session):
 
     if os.path.exists(f"{tmp_dir}/{session}.metadata.txt"):
-        df_pca_metadata = pd.read_csv(f"{tmp_dir}/{session}.metadata.txt")
+        df_pca_metadata = fix_metadata_years(pd.read_csv(f"{tmp_dir}/{session}.metadata.txt"))
         if colorizing_pca in df_pca_metadata.columns and colorizing_pca != "Assigned_to_pop":
             color_col = colorizing_pca
             if color_col == "Country":
@@ -8837,7 +8953,7 @@ def heatmap_PAV(proj_title,session,ordering,metadata_table,reference,colorizing_
     dprint("Heatmap PAV function")
     cluster_names=[]
     scoary_output_file = tmp_dir + "/" + str(session) + ".scoary_results.txt"
-    df_metadata3 = pd.read_csv(tmp_dir + "/" + str(session) + ".df_metadata3.csv")
+    df_metadata3 = fix_metadata_years(pd.read_csv(tmp_dir + "/" + str(session) + ".df_metadata3.csv"))
 
     df_clustering = None
     if os.path.exists(tmp_dir+ "/"+str(session)+".clusters.tsv"):
@@ -9406,7 +9522,7 @@ def tree(colorizing_tree,session):
         snp_based_newick = fp.read()
         
         list_selected = pd.read_csv(tmp_dir + "/" + str(session) + ".selected_genomes.txt", header=None)[0].tolist()
-        df_metadata = pd.read_csv(tmp_dir + "/" + str(session) + ".metadata.txt")
+        df_metadata = fix_metadata_years(pd.read_csv(tmp_dir + "/" + str(session) + ".metadata.txt"))
         dprint(list_selected)
         df_metadata_selected = df_metadata[df_metadata['Strain name'].isin(list_selected)] 
         pass  # debug export removed (perf): df_metadata_selected.to_csv("metadata_selected.csv",sep=',')
@@ -9429,7 +9545,7 @@ def tree1(colorizing_tree,session):
     with open(tmp_dir+"/"+str(session)+".pav_jaccard_tree.nwk") as fp:
         newick = fp.read()
         list_selected = pd.read_csv(tmp_dir + "/" + str(session) + ".selected_genomes.txt", header=None)[0].tolist()
-        df_metadata = pd.read_csv(tmp_dir + "/" + str(session) + ".df_metadata3.csv")
+        df_metadata = fix_metadata_years(pd.read_csv(tmp_dir + "/" + str(session) + ".df_metadata3.csv"))
         df_metadata_selected = df_metadata[df_metadata['Strain name'].isin(list_selected)] 
         df_strains_clusters = pd.read_csv(tmp_dir + "/" + str(session) + ".clusters.tsv",sep="\t")
         df_metadata_selected2 = pd.merge(df_metadata_selected, df_strains_clusters, how="right", left_on='Strain name', right_on='strain')
@@ -10350,7 +10466,7 @@ def init_dataframes(pathname):
                 list_species_with_ptt.append(col)
 
 
-    df_metadata = pd.read_csv(directory+'/metadata.xls',sep='\t')
+    df_metadata = fix_metadata_years(pd.read_csv(directory+'/metadata.xls',sep='\t'))
     #df_metadata["Country"] = df_metadata["Country"].str.split(":", n=1).str[0].str.strip()
     df_metadata["Country"] = (
                             df_metadata["Country"]
@@ -11222,48 +11338,51 @@ def compute_map_bounds(lats, lons, min_span=10):
     Output("country-markers", "children"),
     Output("map_of_samples", "bounds"),
     Input('metadata_table','selectedRows'),
+    Input('map_location_mode', 'value'),
     State('metadata_table','rowData'),
 )
-def update_markers(value, row_data):
-    """One marker per country: size = number of selected genomes, grey when none is selected.
-    Clicking a marker deselects (or selects again) all the genomes of the country."""
+def update_markers(value, mode, row_data):
+    """One marker per country (mode 'country') or per GPS location (mode 'gps', genomes without
+    coordinates at the centre of their country, blue outline): size = number of selected genomes,
+    grey when none is selected. Clicking a marker deselects (or selects again) all its genomes."""
     rows = row_data or value or []
     if not rows:
         return [], no_update
-    df_all = pd.DataFrame(rows)
-    if "Country" not in df_all.columns:
-        return [], no_update
+    mode = mode or MAP_MODE_COUNTRY
     selected = {str(r.get("Strain name")) for r in (value or [])}
-    df_all["Country"] = df_all["Country"].map(lambda v: clean_country(v) if v is not None else "").fillna("").astype(str)
-    df_all["selected"] = df_all["Strain name"].astype(str).isin(selected)
-    df_country = df_all.groupby("Country").agg(total=("selected", "size"), count=("selected", "sum")).reset_index()
-    df_country = df_country[df_country["Country"] != ""]
-    df_country["lat"] = df_country["Country"].apply(get_lat)
-    df_country["lon"] = df_country["Country"].apply(get_lon)
-    df_country = df_country[df_country["lat"].notna()]
-    if df_country.empty:
+    groups = {}
+    for r in rows:
+        loc = map_location(r, mode)
+        if not loc:
+            continue
+        key, label, lat, lon, exact = loc
+        g = groups.setdefault(key, {"label": label, "lat": lat, "lon": lon, "exact": exact, "total": 0, "count": 0})
+        g["total"] += 1
+        if str(r.get("Strain name")) in selected:
+            g["count"] += 1
+    if not groups:
         return [], no_update
-    max_strains = max(df_country["total"].max(), 1)
+    max_strains = max(max(g["total"] for g in groups.values()), 1)
 
     markers = []
-    for _, row in df_country.iterrows():
-        n_sel, total = int(row["count"]), int(row["total"])
+    for key, g in groups.items():
+        n_sel, total = g["count"], g["total"]
         radius = 5 + 20 * (max(n_sel, 1) / max_strains) ** 0.5
         action = "deselect" if n_sel else "select"
         markers.append(
             dl.CircleMarker(
                 # the state is part of the id: the marker is re-created (and its color updated) when it changes
-                id={"type": "country-marker", "index": f"{row['Country']}|{1 if n_sel else 0}"},
-                center=[row["lat"], row["lon"]],
+                id={"type": "country-marker", "index": f"{key}|{1 if n_sel else 0}"},
+                center=[g["lat"], g["lon"]],
                 radius=radius if n_sel else 5,
-                children=[dl.Tooltip(f"{row['Country']}: {n_sel} / {total} genomes selected (click to {action} them)")],
-                color="black",
+                children=[dl.Tooltip(f"{g['label']}: {n_sel} / {total} genomes selected (click to {action} them)")],
+                color="black" if g["exact"] else "#1f77b4",
                 fillColor="red" if n_sel else "#bbbbbb",
                 fillOpacity=0.7 if n_sel else 0.5,
-                weight=1,
+                weight=1 if g["exact"] else 3,
             )
         )
-    return markers, compute_map_bounds(df_country["lat"].tolist(), df_country["lon"].tolist())
+    return markers, compute_map_bounds([g["lat"] for g in groups.values()], [g["lon"] for g in groups.values()])
 
 
 @app.callback(
@@ -11271,16 +11390,20 @@ def update_markers(value, row_data):
     Input({"type": "country-marker", "index": ALL}, "n_clicks"),
     State("metadata_table", "selectedRows"),
     State("metadata_table", "rowData"),
+    State("map_location_mode", "value"),
     prevent_initial_call=True
 )
-def toggle_country_genomes(n_clicks, selected_rows, row_data):
-    """Click on a country of the map: deselect all its genomes (or select them if none is selected)."""
+def toggle_country_genomes(n_clicks, selected_rows, row_data, mode=None):
+    """Click on a marker of the map (country or GPS location): deselect all its genomes
+    (or select them if none is selected)."""
     trig = ctx.triggered_id
     if not trig or not ctx.triggered or not ctx.triggered[0].get("value"):
         raise PreventUpdate   # markers re-created (n_clicks = None)
-    country = str(trig["index"]).rsplit("|", 1)[0]
+    key = str(trig["index"]).rsplit("|", 1)[0]
+    mode = mode or MAP_MODE_COUNTRY
     row_data = row_data or []
-    in_country = {str(r.get("Strain name")) for r in row_data if clean_country(r.get("Country")) == country}
+    in_country = {str(r.get("Strain name")) for r in row_data
+                  if (map_location(r, mode) or (None,))[0] == key}
     selected = {str(r.get("Strain name")) for r in (selected_rows or [])}
     if selected & in_country:
         new_selected = selected - in_country
@@ -11311,7 +11434,7 @@ def build_upset_plot(df_binary, title,feature):
 
 
 def build_geo_pie_clusters(session, clusters_path=None, map_id="geo_pie_clusters_map",
-                           df_clusters=None, group_color_map=None, group_word="cluster"):
+                           df_clusters=None, group_color_map=None, group_word="cluster", location_mode=None):
     """Carte Leaflet (comme celle du haut de page) avec, pour chaque pays,
     un camembert (mini pie chart en CSS, sous forme d'icone HTML) montrant
     la proportion des clusters (HierarchicalClustering) parmi les souches
@@ -11328,15 +11451,17 @@ def build_geo_pie_clusters(session, clusters_path=None, map_id="geo_pie_clusters
     if not os.path.exists(metadata_path) or (df_clusters is None and not os.path.exists(clusters_path)):
         return html.Div("No data available yet.", style={"padding": "20px"})
 
-    df_metadata = pd.read_csv(metadata_path)
+    df_metadata = fix_metadata_years(pd.read_csv(metadata_path))
     if df_clusters is None:
         df_clusters = pd.read_csv(clusters_path, sep="\t")
 
-    if "Country" not in df_metadata.columns:
+    if location_mode is None:
+        location_mode = MAP_MODE_GPS if has_gps_coordinates(df_metadata.to_dict("records")) else MAP_MODE_COUNTRY
+    if "Country" not in df_metadata.columns and not (location_mode == MAP_MODE_GPS and has_gps_coordinates(df_metadata.to_dict("records"))):
         return html.Div("No 'Country' column found in metadata.", style={"padding": "20px"})
 
     df_merged = pd.merge(df_metadata, df_clusters, how="inner", left_on="Strain name", right_on="strain")
-    df_merged = df_merged.dropna(subset=["Country", "HierarchicalClustering"])
+    df_merged = df_merged.dropna(subset=["HierarchicalClustering"])
 
     if df_merged.empty:
         return html.Div("No data available yet.", style={"padding": "20px"})
@@ -11345,22 +11470,20 @@ def build_geo_pie_clusters(session, clusters_path=None, map_id="geo_pie_clusters
     all_clusters = sorted(df_merged["HierarchicalClustering"].unique(), key=natural_key)
     cluster_colors = (group_color_map or category_color_map)(all_clusters)
 
-    # Using GPS location
-    if "GPS_coordinates" in df_metadata.columns:
-        counts_per_country = df_merged.groupby(["GPS_coordinates", "HierarchicalClustering"]).size().reset_index(name="n")
-        totals_per_country = df_merged.groupby("GPS_coordinates").size().reset_index(name="total")
-        totals_per_country[['lat', 'lon']] = totals_per_country['GPS_coordinates'].str.split(',', expand=True)
-        totals_per_country = totals_per_country[totals_per_country["lat"].notna()]
-        counts_per_country = counts_per_country.rename(columns={'GPS_coordinates': 'Country'})
-        totals_per_country = totals_per_country.rename(columns={'GPS_coordinates': 'Country'})
-    # Using Country information
-    else:       
-        counts_per_country = df_merged.groupby(["Country", "HierarchicalClustering"]).size().reset_index(name="n")
-        totals_per_country = df_merged.groupby("Country").size().reset_index(name="total")
-        totals_per_country["lat"] = totals_per_country["Country"].apply(get_lat)
-        totals_per_country["lon"] = totals_per_country["Country"].apply(get_lon)
-        totals_per_country = totals_per_country[totals_per_country["lat"].notna()]
-        
+    # location of each genome: GPS coordinates or country (choice of the project page map)
+    locations = [map_location(r, location_mode) for r in df_merged.to_dict("records")]
+    df_merged = df_merged.assign(
+        _loc_key=[l[0] if l else None for l in locations],
+        _loc_label=[l[1] if l else None for l in locations],
+        _loc_lat=[l[2] if l else None for l in locations],
+        _loc_lon=[l[3] if l else None for l in locations],
+    ).dropna(subset=["_loc_key"])
+    counts_per_country = (df_merged.groupby(["_loc_key", "HierarchicalClustering"]).size()
+                          .reset_index(name="n").rename(columns={"_loc_key": "Country"}))
+    totals_per_country = (df_merged.groupby("_loc_key")
+                          .agg(total=("_loc_key", "size"), label=("_loc_label", "first"),
+                               lat=("_loc_lat", "first"), lon=("_loc_lon", "first"))
+                          .reset_index().rename(columns={"_loc_key": "Country"}))
     if totals_per_country.empty:
         return html.Div("Could not locate any of the countries found in the metadata.", style={"padding": "20px"})
 
@@ -11405,7 +11528,7 @@ def build_geo_pie_clusters(session, clusters_path=None, map_id="geo_pie_clusters
         )
 
         strain_word = "strain" if total == 1 else "strains"
-        tooltip_text = country + ": " + str(total) + " " + strain_word + " - " + ", ".join(
+        tooltip_text = str(row.get("label") or country) + ": " + str(total) + " " + strain_word + " - " + ", ".join(
             (group_word + " " if group_word else "") + r["HierarchicalClustering"] + " (" + str(r["n"]) + ")"
             for _, r in sub.iterrows()
         )
@@ -11530,7 +11653,7 @@ def _update_clustering_impl(n_run, n_recalc, v1, r1, method, parameter, session,
     with open(prefix + ".pav_jaccard_tree.nwk") as fp:
         newick = fp.read()
     list_selected = pd.read_csv(prefix + ".selected_genomes.txt", header=None)[0].tolist()
-    df_metadata = pd.read_csv(prefix + ".df_metadata3.csv")
+    df_metadata = fix_metadata_years(pd.read_csv(prefix + ".df_metadata3.csv"))
     df_metadata_selected = df_metadata[df_metadata['Strain name'].isin(list_selected)]
     df_metadata_selected2 = pd.merge(df_metadata_selected, df_clustering_assignation, how="right", left_on='Strain name', right_on='strain')
     html_file = "assets/tree." + str(session) + "." + colorizing_tree + ".html"
@@ -12445,7 +12568,7 @@ submit_genomes.register_callbacks(app)
 def strain_color_values(strains, session, color_by):
     """Value used to color each strain: cluster number (HierarchicalClustering) is handled by the caller,
     otherwise the metadata column (Country cleaned). Missing values -> 'Unknown'."""
-    df_metadata = pd.read_csv(tmp_dir + "/" + str(session) + ".df_metadata3.csv")
+    df_metadata = fix_metadata_years(pd.read_csv(tmp_dir + "/" + str(session) + ".df_metadata3.csv"))
     mapping = {}
     if color_by in df_metadata.columns:
         mapping = dict(zip(df_metadata["Strain name"].astype(str), df_metadata[color_by]))
@@ -12482,7 +12605,7 @@ def build_cluster_tree_html(newick_file, clusters_file, session, colorizing_tree
     """Tree (phylotree) of a clustering, colored by cluster or by a metadata column."""
     with open(newick_file) as fp:
         newick = fp.read()
-    df_metadata = pd.read_csv(tmp_dir + "/" + str(session) + ".df_metadata3.csv")
+    df_metadata = fix_metadata_years(pd.read_csv(tmp_dir + "/" + str(session) + ".df_metadata3.csv"))
     df_strains_clusters = pd.read_csv(clusters_file, sep="\t")
     df_tree = pd.merge(df_metadata, df_strains_clusters, how="right", left_on='Strain name', right_on='strain')
     df_tree['Strain name'] = df_tree['Strain name'].fillna(df_tree['strain'])
@@ -12502,7 +12625,7 @@ def build_segments_tree_html(session, reference, colorizing_tree):
     prefix = segments_clustering_prefix(session, reference)
     with open(prefix + ".pav_jaccard_tree.nwk") as fp:
         newick = fp.read()
-    df_metadata = pd.read_csv(tmp_dir + "/" + str(session) + ".df_metadata3.csv")
+    df_metadata = fix_metadata_years(pd.read_csv(tmp_dir + "/" + str(session) + ".df_metadata3.csv"))
     if "Country" in df_metadata.columns:
         df_metadata["Country"] = (
             df_metadata["Country"].fillna("").astype(str)
@@ -12636,7 +12759,7 @@ def _update_clustering_segments_impl(n_run, n_recalc, v1, r1, method, parameter,
     # metadata columns available to colorize the tree (same as for the gene-based tree)
     options = dash.no_update
     try:
-        df_metadata = pd.read_csv(tmp_dir + "/" + str(session) + ".df_metadata3.csv", nrows=1)
+        df_metadata = fix_metadata_years(pd.read_csv(tmp_dir + "/" + str(session) + ".df_metadata3.csv", nrows=1))
         options = [c for c in df_metadata.columns.tolist() if c not in ("Strain name",) and not c.startswith("Unnamed")]
         options.append("HierarchicalClustering")
     except Exception as e:
@@ -12686,16 +12809,18 @@ def update_clustering_parameter_segments(method):
     Output('geo_pie_clusters-segments', 'children'),
     Input('table_clustering_assignation-segments', 'rowData'),
     Input('tab2bis', 'value'),
+    Input('map_location_mode', 'value'),
     State('current_session', 'value'),
     State('reference', 'value'),
 )
-def update_geo_pie_clusters_segments(rowData, tab_value, session, reference):
+def update_geo_pie_clusters_segments(rowData, tab_value, location_mode, session, reference):
     if not rowData:
         return html.Div("Clustering not computed yet.", style={"padding": "20px"})
     return build_geo_pie_clusters(
         session,
         clusters_path=segments_clustering_prefix(session, reference) + ".clusters.tsv",
         map_id="geo_pie_clusters_segments_map",
+        location_mode=location_mode,
     )
 
 
@@ -13943,7 +14068,7 @@ def update_detail_snp(click_vcf, cell1, cell2, cell3, session):
         "Genotype": ["Alt" if v == 1 else ("Ref" if v == 0 else "missing") for v in alt_row.values],
     })
     try:
-        df_meta = pd.read_csv(tmp_dir + "/" + str(session) + ".df_metadata3.csv")
+        df_meta = fix_metadata_years(pd.read_csv(tmp_dir + "/" + str(session) + ".df_metadata3.csv"))
         meta_cols = [c for c in ("Country", "Organism", "Continent") if c in df_meta.columns]
         if meta_cols:
             df_gt = df_gt.merge(df_meta[["Strain name"] + meta_cols].drop_duplicates("Strain name"),
@@ -14855,7 +14980,7 @@ def _run_snp_analyses(n_run, v1, r1, max_k, session, dimension_pca, colorizing_p
             df_pca = pd.DataFrame({'#IID': df_eig[0].astype(str), 'PC1': df_eig[2], 'PC2': df_eig[3], 'PC3': df_eig[4]})
     df_meta = pd.DataFrame(columns=['Strain name'])
     if os.path.exists(prefix + ".snp_metadata.csv"):
-        df_meta = pd.read_csv(prefix + ".snp_metadata.csv")
+        df_meta = fix_metadata_years(pd.read_csv(prefix + ".snp_metadata.csv"))
         df_meta['Strain name'] = df_meta['Strain name'].astype(str)
     df_base = pd.merge(df_pca, df_meta, left_on='#IID', right_on='Strain name', how='left')
     df_base['Strain name'] = df_base['Strain name'].fillna(df_base['#IID'])
@@ -14925,7 +15050,7 @@ def _run_snp_analyses(n_run, v1, r1, max_k, session, dimension_pca, colorizing_p
 def pav_haplotype_color_options(session):
     options = ["HierarchicalClustering"]
     try:
-        df_metadata = pd.read_csv(tmp_dir + "/" + str(session) + ".df_metadata3.csv", nrows=1)
+        df_metadata = fix_metadata_years(pd.read_csv(tmp_dir + "/" + str(session) + ".df_metadata3.csv", nrows=1))
         options += [c for c in df_metadata.columns.tolist()
                     if c not in ("Strain name", "HierarchicalClustering") and not c.startswith("Unnamed")]
     except Exception as e:
@@ -14972,7 +15097,7 @@ def build_haplotype_network(values, session, out_prefix, color_by, recompute, un
     if group_label is not None and label == group_label:
         df_meta[label] = df_meta["Strain_name"].map(group_map or {})
     else:
-        df_metadata = pd.read_csv(tmp_dir + "/" + str(session) + ".df_metadata3.csv")
+        df_metadata = fix_metadata_years(pd.read_csv(tmp_dir + "/" + str(session) + ".df_metadata3.csv"))
         mapping = dict(zip(df_metadata["Strain name"].astype(str), df_metadata[label])) if label in df_metadata.columns else {}
         df_meta[label] = df_meta["Strain_name"].map(mapping)
         if label == "Country":
@@ -15151,7 +15276,7 @@ def haplotype_network_snps(header, color_by, label_mode, session):
         return "", "No SNP without missing data: the haplotype network cannot be computed."
     populations = {}
     if os.path.exists(prefix + ".metadata.txt"):
-        df_pop = pd.read_csv(prefix + ".metadata.txt")
+        df_pop = fix_metadata_years(pd.read_csv(prefix + ".metadata.txt"))
         if {"Strain name", "Assigned_to_pop"}.issubset(df_pop.columns):
             populations = dict(zip(df_pop["Strain name"].astype(str), df_pop["Assigned_to_pop"].astype(str)))
     src, info = build_haplotype_network(values, session, prefix + ".snps", color_by or "Population as defined by sNMF", recompute, "SNPs",
@@ -15218,10 +15343,11 @@ def download_snmf_assignation(n, session):
 @app.callback(
     Output("geo_pie_snmf", "children"),
     Input("snps-snmf-header", "children"),
+    Input("map_location_mode", "value"),
     State("current_session", "value"),
     prevent_initial_call=True
 )
-def update_geo_pie_snmf(header, session):
+def update_geo_pie_snmf(header, location_mode, session):
     if not session:
         raise PreventUpdate
     rows = [r for r in snmf_assignation_records(session)
@@ -15231,7 +15357,7 @@ def update_geo_pie_snmf(header, session):
     df_pop = pd.DataFrame({"strain": [r["strain"] for r in rows],
                            "HierarchicalClustering": [r["population"] for r in rows]})
     return build_geo_pie_clusters(session, map_id="geo_pie_snmf_map", df_clusters=df_pop,
-                                  group_color_map=population_color_map, group_word="")
+                                  group_color_map=population_color_map, group_word="", location_mode=location_mode)
 
 
 # Cluster column of the assignation tables colored as in the PCoA / tree / haplotype network
@@ -17034,7 +17160,7 @@ def gg_groups(session, group_by, specific_to, genomes):
         ccol = next((c for c in (GG_CLUSTERING, "cluster") if c in df.columns), df.columns[-1])
         groups = {str(s): f"Cluster_{c}" for s, c in zip(df["strain"], df[ccol]) if str(s) in genomes}
         return groups, category_color_map(groups.values())
-    df = pd.read_csv(tmp_dir + "/" + str(session) + ".df_metadata3.csv")
+    df = fix_metadata_years(pd.read_csv(tmp_dir + "/" + str(session) + ".df_metadata3.csv"))
     values = df[group_by].map(clean_country) if group_by == "Country" else df[group_by]
     groups = {str(s): str(v) for s, v in zip(df["Strain name"], values) if str(s) in genomes and not is_missing_category(v)}
     return groups, category_color_map(groups.values())
