@@ -2199,7 +2199,10 @@ html.Div(id='genes-clustering-results', style={'display': 'none', 'paddingLeft':
                                         [
                                             dbc.CardBody(
                                                 [
-                                                    dcc.Loading(html.Iframe(id='iframe-content',style={'width': '100%', 'height': '700px', 'border': 'none'}))
+                                                    dcc.Loading(html.Iframe(id='iframe-content',style={'width': '100%', 'height': '700px', 'border': 'none'})),
+                                                    html.Button("Download tree (Newick)", id="download_tree_newick_genes", className="thin-button", n_clicks=0,
+                                                                title="Tree in Newick format (.nwk), readable by iTOL, FigTree, MEGA, R ape…"),
+                                                    dcc.Download(id="download-tree-newick-genes"),
                                                 ],
                                                 style={"textAlign": "center"}
                                             ),
@@ -2845,7 +2848,10 @@ html.Div(id='segments-clustering-results', style={'display': 'none', 'paddingLef
                                         [
                                             dbc.CardBody(
                                                 [
-                                                    dcc.Loading(html.Iframe(id='iframe-content-segments',style={'width': '100%', 'height': '700px', 'border': 'none'}))
+                                                    dcc.Loading(html.Iframe(id='iframe-content-segments',style={'width': '100%', 'height': '700px', 'border': 'none'})),
+                                                    html.Button("Download tree (Newick)", id="download_tree_newick_segments", className="thin-button", n_clicks=0,
+                                                                title="Tree in Newick format (.nwk), readable by iTOL, FigTree, MEGA, R ape…"),
+                                                    dcc.Download(id="download-tree-newick-segments"),
                                                 ],
                                                 style={"textAlign": "center"}
                                             ),
@@ -3567,6 +3573,9 @@ html.Div(id='snps-snmf-results', style={'display': 'none', 'paddingLeft': '15px'
             html.Div(dcc.Dropdown(['Country', 'Population as defined by sNMF'], value='Population as defined by sNMF', id='colorizing_tree'),
                      id='snptree_tab_content', style={"display": "none"}),
             dcc.Loading(html.Iframe(id='iframe-snptree', style={'width': '100%', 'height': '650px', 'border': 'none'})),
+            html.Button("Download tree (Newick)", id="download_tree_newick_snps", className="thin-button", n_clicks=0,
+                        title="Neighbour-joining tree in Newick format (.nwk), readable by iTOL, FigTree, MEGA, R ape…"),
+            dcc.Download(id="download-tree-newick-snps"),
         ], style={"textAlign": "center"})], style={"borderRadius": "16px","overflow": "hidden","border": "none","boxShadow": "0 6px 15px rgba(0,0,0,.15)", "height": "100%"}), width=4),
         dbc.Col(dbc.Card([dbc.CardBody([
             html.H5("Assignation to populations"),
@@ -3760,7 +3769,10 @@ html.Div(id='snps-snmf-results', style={'display': 'none', 'paddingLeft': '15px'
                             dbc.Row([
                                 dbc.Col(dbc.Card([dbc.CardBody([dcc.Loading(dcc.Graph(id='pcoa-repeats', style={'width': '100%', 'height': '700px'}))],
                                                                style={"textAlign": "center"})], style={"borderRadius": "16px","overflow": "hidden","border": "none","boxShadow": "0 6px 15px rgba(0,0,0,.15)"})),
-                                dbc.Col(dbc.Card([dbc.CardBody([dcc.Loading(html.Iframe(id='iframe-content-repeats', style={'width': '100%', 'height': '700px', 'border': 'none'}))],
+                                dbc.Col(dbc.Card([dbc.CardBody([dcc.Loading(html.Iframe(id='iframe-content-repeats', style={'width': '100%', 'height': '700px', 'border': 'none'})),
+                                                                html.Button("Download tree (Newick)", id="download_tree_newick_repeats", className="thin-button", n_clicks=0,
+                                                                            title="Tree in Newick format (.nwk), readable by iTOL, FigTree, MEGA, R ape…"),
+                                                                dcc.Download(id="download-tree-newick-repeats")],
                                                                style={"textAlign": "center"})], style={"borderRadius": "16px","overflow": "hidden","border": "none","boxShadow": "0 6px 15px rgba(0,0,0,.15)"})),
                                 dbc.Col(dbc.Card([dbc.CardBody([
                                     html.H5("Assignation to clusters"),
@@ -15663,6 +15675,73 @@ def download_assignation_repeats(n, session):
         raise PreventUpdate
     df = pd.read_csv(f, sep="\t")[["strain", "HierarchicalClustering"]]
     return dcc.send_data_frame(df.to_csv, "repeats_cluster_assignation.tsv", sep="\t", index=False)
+
+
+##############################################################################################
+# Download of the trees in Newick format (gene / segment / VNTR hierarchical clustering,
+# SNP-based neighbour-joining tree)
+##############################################################################################
+def _send_newick(path, filename):
+    """Send a Newick file as it was written by the clustering (one tree, ending with ';')."""
+    if not path or not os.path.exists(path) or os.path.getsize(path) == 0:
+        raise PreventUpdate
+    with open(path) as fh:
+        newick = fh.read().strip()
+    if not newick:
+        raise PreventUpdate
+    if not newick.endswith(";"):
+        newick += ";"
+    return dcc.send_string(newick + "\n", filename)
+
+
+@app.callback(
+    Output("download-tree-newick-genes", "data"),
+    Input("download_tree_newick_genes", "n_clicks"),
+    State("current_session", "value"),
+    prevent_initial_call=True
+)
+def download_tree_newick_genes(n, session):
+    if not n or not session:
+        raise PreventUpdate
+    return _send_newick(tmp_dir + "/" + str(session) + ".pav_jaccard_tree.nwk", "genes_hierarchical_clustering_tree.nwk")
+
+
+@app.callback(
+    Output("download-tree-newick-segments", "data"),
+    Input("download_tree_newick_segments", "n_clicks"),
+    State("current_session", "value"),
+    State("reference", "value"),
+    prevent_initial_call=True
+)
+def download_tree_newick_segments(n, session, reference):
+    if not n or not session:
+        raise PreventUpdate
+    return _send_newick(segments_clustering_prefix(session, reference) + ".pav_jaccard_tree.nwk",
+                        "segments_hierarchical_clustering_tree.nwk")
+
+
+@app.callback(
+    Output("download-tree-newick-repeats", "data"),
+    Input("download_tree_newick_repeats", "n_clicks"),
+    State("current_session", "value"),
+    prevent_initial_call=True
+)
+def download_tree_newick_repeats(n, session):
+    if not n or not session:
+        raise PreventUpdate
+    return _send_newick(repeats_prefix(session) + ".tree.nwk", "repeats_hierarchical_clustering_tree.nwk")
+
+
+@app.callback(
+    Output("download-tree-newick-snps", "data"),
+    Input("download_tree_newick_snps", "n_clicks"),
+    State("current_session", "value"),
+    prevent_initial_call=True
+)
+def download_tree_newick_snps(n, session):
+    if not n or not session:
+        raise PreventUpdate
+    return _send_newick(tmp_dir + "/" + str(session) + ".dataset.tree", "snp_based_distance_tree.nwk")
 
 
 ##############################################################################################
