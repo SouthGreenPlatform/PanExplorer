@@ -142,6 +142,19 @@ cog_labels = {
     "X": "Mobilome: prophages, transposons"
 }
 
+def _gfa_node_id(segment_name):
+    """GFA node ID of a segment name of node_pav.tsv / the segments heatmap.
+
+    generateNodePAVfromGFA.pl names segments "<rank>_<GFA node ID>" (e.g. "1_180654"):
+    odgi / Bandage need the GFA node ID only ("180654"). A plain ID is returned unchanged.
+    """
+    name = str(segment_name).strip()
+    rank, sep, node = name.rpartition("_")
+    if sep and node.isdigit():
+        return node
+    return name
+
+
 def get_image_dimensions(path: str) -> Tuple[float, float]:
     """Get image dimensions without external dependencies."""
     width, height = 800, 600
@@ -4080,6 +4093,8 @@ def update_geo_pie_clusters(rowData, tab_value, location_mode, session):
 # Gene neighborhood of a cluster (clinker viewer)
 ############################################################
 CLINKER_TEMPLATE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "template_clinker.html")
+# extract_subgraphs.sh is called from the folder of this file (whatever the launch folder)
+APP_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 CLINKER_DEFAULT_FLANK = 5          # neighbor genes drawn on each side of the gene of the reference
 CLINKER_MAX_FLANK = 30
 CLINKER_MAX_GENOMES = 50           # genomes drawn at most
@@ -7818,8 +7833,10 @@ def run_subgraph_extraction(n_clicks,node_list_input, node_data, steps, bp_dist,
     # if not node_ids_list:
     #     return dbc.Alert("No valid numeric node IDs found. Please enter comma-separated integers.", color="warning")
 
-    node_ids_list = []
-    node_ids_list.append(node_ids_raw)
+    # segment names are "<rank>_<GFA node ID>" (node_pav.tsv): odgi needs the GFA node ID
+    node_ids_list = [_gfa_node_id(n) for n in str(node_ids_raw).split(',') if str(n).strip()]
+    if not node_ids_list:
+        return dbc.Alert("No node specified! Enter node IDs in the field above or click a node on the graph.", color="warning")
     
     node_id = node_ids_list[0]    # primary ID (kept for BED logic / single-node paths)
     node_ids_csv = ','.join(node_ids_list)  # for -l flag
@@ -7851,7 +7868,7 @@ def run_subgraph_extraction(n_clicks,node_list_input, node_data, steps, bp_dist,
     # --- 3. Build Command ---
     # Use -l (comma-separated list) for one or more nodes
     cmd_parts = [
-        "bash", "extract_subgraphs.sh",
+        "bash", os.path.join(APP_SCRIPT_DIR, "extract_subgraphs.sh"),
         "-i", input_gfa,
         "-o", output_og,
         "-l", node_ids_csv,
@@ -7943,6 +7960,11 @@ def run_subgraph_extraction(n_clicks,node_list_input, node_data, steps, bp_dist,
         fig.update_yaxes(visible=False, range=[img_h, 0], scaleanchor="x")
         
         # Configure Layout for Interaction
+        subgraph_title = f"Subgraph around segment {node_ids_raw}"
+        if str(node_ids_raw) != node_ids_csv:
+            subgraph_title += f" (GFA node {node_ids_csv})"
+        if viz_type == '--bandage':
+            subgraph_title += " — selected segment in red"
         fig.update_layout(
             width=1000, # or '100%' via style
             height=800,
@@ -7952,11 +7974,14 @@ def run_subgraph_extraction(n_clicks,node_list_input, node_data, steps, bp_dist,
         )
         
         # Return Graph with config enabling scroll zoom
-        return dcc.Graph(
-            figure=fig, 
-            config={'scrollZoom': True, 'displayModeBar': True},
-            style={"width": "100%", "height": "80vh"}
-        )
+        return html.Div([
+            html.H6(subgraph_title, className="mt-3 mb-1"),
+            dcc.Graph(
+                figure=fig, 
+                config={'scrollZoom': True, 'displayModeBar': True},
+                style={"width": "100%", "height": "80vh"}
+            ),
+        ])
 
     return dbc.Alert("Extraction finished, but no output file was found.", color="warning")
 

@@ -52,6 +52,10 @@ while [[ "$#" -gt 0 ]]; do
     shift
 done
 
+# Segment names of node_pav.tsv are "<rank>_<GFA node ID>" (e.g. 1_180654): keep the GFA node ID
+NODE_ID=$(echo "$NODE_ID" | sed -E 's/^[0-9]+_([0-9]+)$/\1/')
+NODE_LIST=$(echo "$NODE_LIST" | sed -E 's/(^|,)[0-9]+_([0-9]+)/\1\2/g')
+
 # Verify required arguments are provided
 if [[ -z $GFA_FILE || -z $OUTPUT_FILE ]]; then
     usage
