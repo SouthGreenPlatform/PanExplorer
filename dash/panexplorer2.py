@@ -5133,6 +5133,7 @@ app.clientside_callback(
         } else if (id === "PAV_graph" && pav && pav.points && pav.points.length) {
             const pt = pav.points[0];   // blocks of identical patterns: customdata = first cluster of the block
             cluster = String(pt.customdata !== undefined && pt.customdata !== null ? pt.customdata : pt.x);
+            if (cluster.indexOf(":") >= 0) { cluster = cluster.split(":").pop(); }   // physical order label
         } else if (id === "my-dashbio-default-circos" && circ) {
             cluster = String(circ.name || "");
         }
@@ -9251,6 +9252,7 @@ def heatmap_PAV(proj_title,session,ordering,metadata_table,reference,colorizing_
     
     list_chromosomes = []
     merged_with_positions3 = []
+    physical_cluster_ids = None
     if ordering != "Hierarchical clustering" and len(df2) > PAV_HEATMAP_BLOCKS_MIN_CLUSTERS:
         # too many clusters: the matrix is drawn as blocks of identical adjacent patterns, which only
         # makes sense in the hierarchical order (the option is also disabled in the dropdown)
@@ -9283,6 +9285,8 @@ def heatmap_PAV(proj_title,session,ordering,metadata_table,reference,colorizing_
         pass  # debug export removed (perf): merged_with_positions3.to_csv("export.tsv")
         merged_with_positions3["col_concat"] = merged_with_positions3["block_id"].astype(str) + ":" + merged_with_positions3["start"].astype(str) + ":" + merged_with_positions3["ClutserID"].astype(str)
         cluster_names = merged_with_positions3["col_concat"].astype(str).tolist()
+        # x labels are "block_id:start:ClutserID": the real cluster id is given in customdata (used by a click)
+        physical_cluster_ids = merged_with_positions3["ClutserID"].astype(str).tolist()
         list_chromosomes = merged_with_positions3["block_id"].tolist()
         merged_with_positions4 = merged_with_positions3[list_sp2]
 
@@ -9510,6 +9514,12 @@ def heatmap_PAV(proj_title,session,ordering,metadata_table,reference,colorizing_
             title_text=f"{title}<br><sup>{nb_clusters_total:,} gene clusters drawn as {len(pav_blocks):,} blocks of adjacent "
                        f"clusters sharing the same presence/absence pattern (block width = number of clusters).</sup>",
             xaxis=dict(showticklabels=False))
+    elif pav_bin_size == 1 and physical_cluster_ids is not None and len(physical_cluster_ids) == len(cluster_names):
+        # ordering by physical position: one column per cluster, customdata = real cluster id
+        # (the hover keeps showing the "block:start:cluster" label of the x axis)
+        fig.update_traces(customdata=[physical_cluster_ids] * len(z), selector=dict(type="heatmap"))
+        if len(fig.data) > 1:
+            fig.update_traces(customdata=physical_cluster_ids, selector=dict(type="scatter"))
     elif pav_bin_size > 1:
         title = fig.layout.title.text or "Presence/Absence Variation (PAV) matrix of genes"
         fig.update_layout(
@@ -9675,6 +9685,8 @@ MACROSYNTENY_MAX_COPIES = 5            # clusters with more copies in a genome a
 MACROSYNTENY_MAX_CHROMS_PER_GENOME = 40
 MACROSYNTENY_ALL = "all"
 MACROSYNTENY_NB_COLORS = 12            # colour bins along the chosen chromosome of the reference
+MACROSYNTENY_HOLE_GENES = 30          # a run is cut when more genes than this lie between two followed genes
+MACROSYNTENY_MIN_RUN = 3              # runs shorter than this are noise (paralog hit, isoform): genes left out
 MACROSYNTENY_MAX_REF_CHROMS = 100      # fragmented assemblies: only the largest sequences of the reference
 
 
@@ -9906,6 +9918,126 @@ def _macro_ribbon(xa1, xa2, xb1, xb2, ya, yb, n=12):
     return xs, ys
 
 
+def _macro_runs(genome, anch, ref_anch, clusters, ref_chroms, run_bin, ptt_file, gap=MACROSYNTENY_MAX_GAP):
+    """Colinear runs of one genome (2026-12-18): the followed clusters present in the genome and in the reference,
+    along each chromosome, cut when the colour bin changes, when the order on the reference jumps by more than
+    `gap` (ranks among the followed genes of this genome) or goes backwards by more than 2, or when more than
+    MACROSYNTENY_HOLE_GENES genes of the genome lie between two consecutive followed genes (insertion / hole).
+    Isolated genes and runs shorter than MACROSYNTENY_MIN_RUN (paralog hits, isoforms) are left out.
+    Returns {"run_of": {cluster: run index}, "runs": [{chrom, start, end, dir, clusters}]}."""
+    import bisect
+    ref_rank_chrom = {c: i for i, c in enumerate(ref_chroms)}
+    tracked = [c for c in anch if c in clusters and c in ref_anch]
+    order = sorted(tracked, key=lambda c: (ref_rank_chrom.get(ref_anch[c][0], 10 ** 6), ref_anch[c][1]))
+    rrank = {c: i for i, c in enumerate(order)}
+    genes, _, _ = _macro_read_ptt(ptt_file)
+    starts = {}
+    for chrom, start, _end, _strand in set(genes.values()):
+        starts.setdefault(chrom, []).append(start)
+    for chrom in starts:
+        starts[chrom].sort()
+    by_chrom = {}
+    for c in tracked:
+        by_chrom.setdefault(anch[c][0], []).append(c)
+    def build(by_chrom):
+        runs, run_of = [], {}
+        for chrom, cl in by_chrom.items():
+            cl.sort(key=lambda c: (anch[c][1], anch[c][2]))
+            # isolated genes (far, on the reference, from both their neighbours: paralog hit, small transposition)
+            # are left out, so that they do not cut a run in two
+            if len(cl) >= 3:
+                keep = [cl[0]]
+                for k in range(1, len(cl) - 1):
+                    r0, r1, r2 = rrank[cl[k - 1]], rrank[cl[k]], rrank[cl[k + 1]]
+                    if abs(r1 - r0) > gap and abs(r2 - r1) > gap and abs(r2 - r0) <= gap:
+                        continue
+                    keep.append(cl[k])
+                keep.append(cl[-1])
+                cl = keep
+            st = starts.get(chrom, [])
+            cur, prev = None, None
+            for c in cl:
+                new = cur is None
+                if not new:
+                    d = rrank[c] - rrank[prev]
+                    between = bisect.bisect_left(st, anch[c][1]) - bisect.bisect_right(st, anch[prev][1])
+                    if (run_bin(c) != run_bin(prev) or abs(d) > gap or between > MACROSYNTENY_HOLE_GENES
+                            or (cur["dir"] != 0 and d * cur["dir"] < 0 and abs(d) > 2)):
+                        new = True
+                    elif cur["dir"] == 0 and d != 0:
+                        cur["dir"] = 1 if d > 0 else -1
+                if new:
+                    cur = {"chrom": chrom, "start": anch[c][1], "end": anch[c][2], "dir": 0, "clusters": []}
+                    runs.append(cur)
+                cur["clusters"].append(c)
+                cur.setdefault("pos", {})[c] = (anch[c][1], anch[c][2])
+                cur["start"] = min(cur["start"], anch[c][1])
+                cur["end"] = max(cur["end"], anch[c][2])
+                run_of[c] = len(runs) - 1
+                prev = c
+
+        return runs, run_of
+
+    runs, run_of = build(by_chrom)
+    for _ in range(2):
+        # genes of the very short runs (noise) are left out, then the runs are rebuilt without them
+        noise = {c for r in runs if len(r["clusters"]) < MACROSYNTENY_MIN_RUN for c in r["clusters"]}
+        if not noise:
+            break
+        by_chrom = {ch: [c for c in cl if c not in noise] for ch, cl in by_chrom.items()}
+        runs, run_of = build(by_chrom)
+    return {"run_of": run_of, "runs": runs}
+
+
+def _macro_run_blocks(runs_a, runs_b, min_size):
+    """Blocks between two genomes = clusters shared by a run of A and a run of B (at least min_size).
+    The ends of the ribbons are snapped to the ends of the runs (first / last block of a run), so that a run has
+    the same extent whatever the neighbouring genome; inside a run split between several blocks, each block keeps
+    the extent of its own genes."""
+    groups = {}
+    for c, ra in runs_a["run_of"].items():
+        rb = runs_b["run_of"].get(c)
+        if rb is not None:
+            groups.setdefault((ra, rb), []).append(c)
+    blocks = []
+    for (ra, rb), cl in groups.items():
+        if len(cl) < min_size:
+            continue
+        A, B = runs_a["runs"][ra], runs_b["runs"][rb]
+        blocks.append({"chrom_a": A["chrom"], "chrom_b": B["chrom"], "run_a": ra, "run_b": rb, "clusters": cl,
+                       "orientation": -1 if (A["dir"] or 1) * (B["dir"] or 1) < 0 else 1})
+    for side, runs in (("a", runs_a), ("b", runs_b)):
+        per_run = {}
+        for blk in blocks:
+            r = runs["runs"][blk["run_" + side]]
+            # extent of the genes of the block on this side
+            idx = {c: i for i, c in enumerate(r["clusters"])}
+            ids = sorted(idx[c] for c in blk["clusters"])
+            blk["_" + side] = (ids[0], ids[-1])
+            per_run.setdefault(blk["run_" + side], []).append(blk)
+        for ri, blks in per_run.items():
+            r = runs["runs"][ri]
+            blks.sort(key=lambda bb: bb["_" + side])
+            for k, blk in enumerate(blks):
+                i0, i1 = blk["_" + side]
+                if k == 0:
+                    i0 = 0
+                if k == len(blks) - 1:
+                    i1 = len(r["clusters"]) - 1
+                # run genes are sorted by position: the extent is given by the genes i0..i1 of the run
+                genes = r["clusters"][i0:i1 + 1]
+                blk[side + "_start"] = r["start"] if i0 == 0 else min(_macro_run_pos(r, g)[0] for g in genes)
+                blk[side + "_end"] = r["end"] if i1 == len(r["clusters"]) - 1 else max(_macro_run_pos(r, g)[1] for g in genes)
+    for blk in blocks:
+        blk.pop("_a", None)
+        blk.pop("_b", None)
+    return blocks
+
+
+def _macro_run_pos(run, cluster):
+    return run["pos"][cluster]
+
+
 def _macro_default_order(info):
     """Genomes under the reference, in the order of the matrix."""
     return list(info.get("genomes", [])[1:])
@@ -10002,6 +10134,12 @@ def compute_macrosynteny_figure(session, chromosome, min_size, order=None):
         best = max(counts, key=counts.get)
         return chrom_colors.get(best, grey), str(best)
 
+    def run_bin(c):
+        rec = ref_anch[c]
+        if single:
+            return min(MACROSYNTENY_NB_COLORS - 1, int(rec[1] / chrom_len * MACROSYNTENY_NB_COLORS))
+        return rec[0]
+
     # blocks between consecutive genomes, chromosomes shown in each row
     rows = [genomes[0]]
     if single:
@@ -10009,9 +10147,18 @@ def compute_macrosynteny_figure(session, chromosome, min_size, order=None):
     else:
         used = {ref_anch[x][0] for x in clusters if x in ref_anch}
         visible = {ref: [c for c in ref_chroms if c in used][:MACROSYNTENY_MAX_CHROMS_PER_GENOME]}
+    # 2026-12-18: the blocks are built from colinear RUNS defined once per genome (consecutive genes of the
+    # followed clusters, in the same order as on the reference, same colour), so that a segment of a chromosome
+    # has the same start/end towards the genome above and the genome below; holes (insertions, missing genes)
+    # break the runs and remain visible
+    runs_cache = {}
     pair_blocks = []
     for ga, gb in zip(genomes[:-1], genomes[1:]):
-        blocks = [b for b in _macro_blocks(anchors[ga], anchors[gb], clusters, min_size)
+        for g in (ga, gb):
+            if g not in runs_cache:
+                runs_cache[g] = _macro_runs(g, anchors[g], ref_anch, clusters, ref_chroms, run_bin,
+                                            info["directory"] + "/genomes/genomes/" + g + ".ptt")
+        blocks = [b for b in _macro_run_blocks(runs_cache[ga], runs_cache[gb], min_size)
                   if b["chrom_a"] in visible.get(ga, [])]
         weight = {}
         for b in blocks:
@@ -10118,18 +10265,10 @@ def compute_macrosynteny_figure(session, chromosome, min_size, order=None):
         for b in blocks:
             # one chromosome: the block is cut where the colour (position on the reference) changes,
             # so that the gradient of the reference chromosome can be followed through the genomes
-            pieces = [b["clusters"]]
-            if single:
-                pieces, prev = [], None
-                for c in sorted(b["clusters"], key=lambda c: anch_a[c][1]):
-                    k = block_color([c])[0]
-                    if k != prev:
-                        pieces.append([])
-                        prev = k
-                    pieces[-1].append(c)
-            for cl in pieces:
-                xa1, xa2 = span(ga, b["chrom_a"], min(anch_a[c][1] for c in cl), max(anch_a[c][2] for c in cl))
-                xb1, xb2 = span(gb, b["chrom_b"], min(anch_b[c][1] for c in cl), max(anch_b[c][2] for c in cl))
+            # (the runs are already cut where the colour changes)
+            for cl in [b["clusters"]]:
+                xa1, xa2 = span(ga, b["chrom_a"], b["a_start"], b["a_end"])
+                xb1, xb2 = span(gb, b["chrom_b"], b["b_start"], b["b_end"])
                 if drawn_orientation(b) < 0:
                     xb1, xb2 = xb2, xb1
                 xs, ys = _macro_ribbon(xa1, xa2, xb1, xb2, ya, yb)
@@ -13505,8 +13644,11 @@ def get_cluster_from_trigger(triggered, cell1, cell2, cell3, cell4, event_circos
         if triggered == "PAV_graph" and event_pav:
             point = event_pav['points'][0]
             if point.get('customdata') is not None:   # block of identical patterns: its first cluster
-                return str(point['customdata'])
-            return str(point['x'])
+                cluster = str(point['customdata'])
+            else:
+                cluster = str(point['x'])
+            # physical order: x label is "block_id:start:ClutserID"
+            return cluster.rsplit(":", 1)[-1] if ":" in cluster else cluster
         if triggered == "my-dashbio-default-circos" and event_circos:
             return str(event_circos['name'])
     except (KeyError, IndexError, TypeError):
