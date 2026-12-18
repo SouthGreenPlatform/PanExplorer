@@ -2450,6 +2450,25 @@ html.Div(id='genes-cog-results', style={'display': 'none'}, children=[
                                          "the genomes are drawn in the order of this list.",
                                          style={'fontSize': '0.85em', 'color': '#777', 'marginTop': '3px'}),
                             ], style={'marginTop': '10px'}),
+                            html.Div([
+                                html.Div([
+                                    html.Label("Genes followed: "),
+                                    dcc.Dropdown(
+                                        options=[
+                                            {'label': 'Core genes of the displayed genomes', 'value': 'core'},
+                                            {'label': 'All the genes of the reference', 'value': 'reference'},
+                                        ],
+                                        id='macrosynteny_genes', value='core', clearable=False,
+                                        style={'width': '320px'}),
+                                ], style={'display': 'inline-block', 'marginRight': '20px', 'verticalAlign': 'top'}),
+                                html.Div([
+                                    html.Label("Gap between blocks when more than … other genes: "),
+                                    dcc.Dropdown(
+                                        options=[{'label': str(n), 'value': n} for n in [0, 2, 5, 10, 30, 100]],
+                                        id='macrosynteny_hole', value=5, clearable=False,
+                                        style={'width': '150px'}),
+                                ], style={'display': 'inline-block', 'verticalAlign': 'top'}),
+                            ], style={'marginTop': '10px'}),
                             html.Div("The genes of the chosen chromosome of the reference (first row) are followed in the other "
                                      "genomes: each row shows the chromosomes that carry them, ribbons are colinear blocks between "
                                      "two consecutive genomes (crossed ribbons = inversions). Click on the middle of a ribbon to "
@@ -9685,7 +9704,9 @@ MACROSYNTENY_MAX_COPIES = 5            # clusters with more copies in a genome a
 MACROSYNTENY_MAX_CHROMS_PER_GENOME = 40
 MACROSYNTENY_ALL = "all"
 MACROSYNTENY_NB_COLORS = 12            # colour bins along the chosen chromosome of the reference
-MACROSYNTENY_HOLE_GENES = 30          # a run is cut when more genes than this lie between two followed genes
+MACROSYNTENY_HOLE_GENES = 5           # default: a run is cut when more genes than this lie between two followed genes
+MACROSYNTENY_HOLE_CHOICES = [0, 2, 5, 10, 30, 100]
+MACROSYNTENY_GENES_DEFAULT = "core"   # genes followed: "core" (present in all the displayed genomes) or "reference"
 MACROSYNTENY_MIN_RUN = 3              # runs shorter than this are noise (paralog hit, isoform): genes left out
 MACROSYNTENY_MAX_REF_CHROMS = 100      # fragmented assemblies: only the largest sequences of the reference
 
@@ -9918,11 +9939,12 @@ def _macro_ribbon(xa1, xa2, xb1, xb2, ya, yb, n=12):
     return xs, ys
 
 
-def _macro_runs(genome, anch, ref_anch, clusters, ref_chroms, run_bin, ptt_file, gap=MACROSYNTENY_MAX_GAP):
+def _macro_runs(genome, anch, ref_anch, clusters, ref_chroms, run_bin, ptt_file, gap=MACROSYNTENY_MAX_GAP,
+                hole=MACROSYNTENY_HOLE_GENES):
     """Colinear runs of one genome (2026-12-18): the followed clusters present in the genome and in the reference,
     along each chromosome, cut when the colour bin changes, when the order on the reference jumps by more than
     `gap` (ranks among the followed genes of this genome) or goes backwards by more than 2, or when more than
-    MACROSYNTENY_HOLE_GENES genes of the genome lie between two consecutive followed genes (insertion / hole).
+    `hole` genes of the genome lie between two consecutive followed genes (insertion / hole).
     Isolated genes and runs shorter than MACROSYNTENY_MIN_RUN (paralog hits, isoforms) are left out.
     Returns {"run_of": {cluster: run index}, "runs": [{chrom, start, end, dir, clusters}]}."""
     import bisect
@@ -9961,7 +9983,7 @@ def _macro_runs(genome, anch, ref_anch, clusters, ref_chroms, run_bin, ptt_file,
                 if not new:
                     d = rrank[c] - rrank[prev]
                     between = bisect.bisect_left(st, anch[c][1]) - bisect.bisect_right(st, anch[prev][1])
-                    if (run_bin(c) != run_bin(prev) or abs(d) > gap or between > MACROSYNTENY_HOLE_GENES
+                    if (run_bin(c) != run_bin(prev) or abs(d) > gap or between > hole
                             or (cur["dir"] != 0 and d * cur["dir"] < 0 and abs(d) > 2)):
                         new = True
                     elif cur["dir"] == 0 and d != 0:
@@ -10074,7 +10096,7 @@ def macrosynteny_sorted_genomes(session, mode):
     return order
 
 
-def compute_macrosynteny_figure(session, chromosome, min_size, order=None):
+def compute_macrosynteny_figure(session, chromosome, min_size, order=None, genes=None, hole=None):
     """Riparian plot: the reference at the top, then the other genomes; ribbons = colinear blocks between
     two consecutive genomes. With one chromosome of the reference, only its genes are followed, and each
     genome shows the chromosomes that carry them (chr1 of the reference -> chr1 of the others + translocations)."""
@@ -10111,6 +10133,20 @@ def compute_macrosynteny_figure(session, chromosome, min_size, order=None):
             clusters.update(anchors[g].keys())
     if not clusters:
         return _macro_empty_figure("No gene cluster on chromosome %s of the reference." % chromosome)
+    # 2026-12-18: by default only the genes present in ALL the displayed genomes (core genes of the display) are
+    # followed, so that every ribbon links the same genes from top to bottom and the regions without core genes
+    # (genomic islands, insertions, accessory genes) remain as gaps between the ribbons
+    genes = genes or MACROSYNTENY_GENES_DEFAULT
+    try:
+        hole = int(hole) if hole is not None else MACROSYNTENY_HOLE_GENES
+    except (TypeError, ValueError):
+        hole = MACROSYNTENY_HOLE_GENES
+    if genes == "core":
+        for g in genomes:
+            clusters = clusters & set(anchors[g].keys())
+        if not clusters:
+            return _macro_empty_figure("No gene shared by all the displayed genomes%s: hide some genomes, or follow "
+                                       "all the genes of the reference." % (" on " + chromosome if single else ""))
 
     # colour of a block: position along the chosen chromosome / chromosome of the reference
     ref_chroms = _macro_ref_chromosomes(ref, lengths[ref])
@@ -10157,7 +10193,7 @@ def compute_macrosynteny_figure(session, chromosome, min_size, order=None):
         for g in (ga, gb):
             if g not in runs_cache:
                 runs_cache[g] = _macro_runs(g, anchors[g], ref_anch, clusters, ref_chroms, run_bin,
-                                            info["directory"] + "/genomes/genomes/" + g + ".ptt")
+                                            info["directory"] + "/genomes/genomes/" + g + ".ptt", hole=hole)
         blocks = [b for b in _macro_run_blocks(runs_cache[ga], runs_cache[gb], min_size)
                   if b["chrom_a"] in visible.get(ga, [])]
         weight = {}
@@ -10330,10 +10366,11 @@ def compute_macrosynteny_figure(session, chromosome, min_size, order=None):
         return _macro_empty_figure("No colinear block of at least %d genes%s: decrease the minimum number of genes per block." % (
             min_size, " on %s" % chromosome if single else ""))
     if single:
-        title = "Macro-synteny of chromosome %s of %s (%d genes) — %d colinear blocks of ≥ %d genes" % (
-            chromosome, ref, len(clusters), nb, min_size)
+        title = "Macro-synteny of chromosome %s of %s (%d %sgenes) — %d colinear blocks of ≥ %d genes" % (
+            chromosome, ref, len(clusters), "core " if genes == "core" else "", nb, min_size)
     else:
-        title = "Macro-synteny (all chromosomes of %s) — %d colinear blocks of ≥ %d genes" % (ref, nb, min_size)
+        title = "Macro-synteny (all chromosomes of %s, %d %sgenes) — %d colinear blocks of ≥ %d genes" % (
+            ref, len(clusters), "core " if genes == "core" else "", nb, min_size)
     fig.update_layout(
         title=title, plot_bgcolor="white", height=max(350, 110 * len(rows) + 120),
         xaxis=dict(title="Position (Mb)", showgrid=False, zeroline=False),
@@ -10357,21 +10394,25 @@ def _macro_order_key(session, order):
     return list(order)
 
 
-def _macro_mark_displayed(session, chromosome, min_size, order=None):
+def _macro_mark_displayed(session, chromosome, min_size, order=None, genes=None, hole=None):
     try:
         with open(tmp_dir + "/" + str(session) + ".macrosynteny.displayed", "w") as fh:
             json.dump({"chromosome": chromosome, "min_size": str(min_size),
-                       "order": _macro_order_key(session, order)}, fh)
+                       "order": _macro_order_key(session, order),
+                       "genes": genes or MACROSYNTENY_GENES_DEFAULT,
+                       "hole": str(hole if hole is not None else MACROSYNTENY_HOLE_GENES)}, fh)
     except OSError:
         pass
 
 
-def _macro_is_displayed(session, chromosome, min_size, order=None):
+def _macro_is_displayed(session, chromosome, min_size, order=None, genes=None, hole=None):
     try:
         with open(tmp_dir + "/" + str(session) + ".macrosynteny.displayed") as fh:
             d = json.load(fh)
         return (d.get("chromosome") == chromosome and d.get("min_size") == str(min_size)
-                and d.get("order") == _macro_order_key(session, order))
+                and d.get("order") == _macro_order_key(session, order)
+                and d.get("genes") == (genes or MACROSYNTENY_GENES_DEFAULT)
+                and d.get("hole") == str(hole if hole is not None else MACROSYNTENY_HOLE_GENES))
     except (OSError, ValueError):
         return False
 
@@ -10541,19 +10582,21 @@ def download_macrosynteny_block(n_clicks):
     Input('chromosome', 'value'),
     Input('minimal_size_block', 'value'),
     Input('macrosynteny_genome_order', 'value'),
+    Input('macrosynteny_genes', 'value'),
+    Input('macrosynteny_hole', 'value'),
     State('current_session', 'value'),
     prevent_initial_call=True
 )
-def update_macrosynteny(chromosome, min_size, order, session):
+def update_macrosynteny(chromosome, min_size, order, genes, hole, session):
     if not session or not validate_session_id(session) or not chromosome:
         raise PreventUpdate
-    if _macro_is_displayed(session, chromosome, min_size, order):
+    if _macro_is_displayed(session, chromosome, min_size, order, genes, hole):
         raise PreventUpdate
     info = _macro_load_inputs(session)
     if not info:
         raise PreventUpdate
-    fig = compute_macrosynteny_figure(session, chromosome, min_size, order)
-    _macro_mark_displayed(session, chromosome, min_size, order)
+    fig = compute_macrosynteny_figure(session, chromosome, min_size, order, genes, hole)
+    _macro_mark_displayed(session, chromosome, min_size, order, genes, hole)
     return fig, no_update
 
 
