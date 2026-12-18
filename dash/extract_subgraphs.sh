@@ -293,8 +293,27 @@ if $RUN_BANDAGE; then
     if [[ ! -f "$SUBGRAPH_GFA" ]]; then
         "$ODGI_EXE" view -i "$OUTPUT_FILE" -g > "$SUBGRAPH_GFA"
     fi
-    "$BANDAGE_EXE" image "$SUBGRAPH_GFA" "${OUTPUT_FILE%.og}_bandage.svg" --names --lengths --depth --colour random --centre --fontsize 12 
-    echo "Bandage SVG: ${OUTPUT_FILE%.og}_bandage.svg"
+    BANDAGE_SVG="${OUTPUT_FILE%.og}_bandage.svg"
+    # Selected segment(s) (-n / -l) in red, the other segments in grey (CL:z: tag + --colour custom)
+    SELECTED_NODES="${NODE_ID}${NODE_ID:+${NODE_LIST:+,}}${NODE_LIST}"
+    COLOURED_GFA="${OUTPUT_FILE%.og}.selected.gfa"
+    awk -v FS="\t" -v OFS="\t" -v sel="$SELECTED_NODES" -v red="#e31a1c" -v grey="#bdbdbd" '
+        BEGIN { n = split(sel, a, ","); for (i = 1; i <= n; i++) if (a[i] != "") wanted[a[i]] = 1 }
+        $1 == "S" {
+            sub(/\r$/, "")
+            line = $1 OFS $2 OFS $3
+            for (i = 4; i <= NF; i++) if ($i !~ /^CL:z:/) line = line OFS $i
+            if ($2 in wanted) { line = line OFS "CL:z:" red; found++ } else { line = line OFS "CL:z:" grey }
+            print line; next
+        }
+        { print }
+        END { if (!found) print "Warning: selected segment(s) " sel " not found in the subgraph" > "/dev/stderr" }
+    ' "$SUBGRAPH_GFA" > "$COLOURED_GFA"
+    if ! "$BANDAGE_EXE" image "$COLOURED_GFA" "$BANDAGE_SVG" --names --lengths --colour custom --fontsize 12 --toutline 1; then
+        echo "Warning: Bandage with custom colours failed, falling back to random colours."
+        "$BANDAGE_EXE" image "$SUBGRAPH_GFA" "$BANDAGE_SVG" --names --lengths --depth --colour random --centre --fontsize 12
+    fi
+    echo "Bandage SVG: $BANDAGE_SVG"
 fi 
 
 "$ODGI_EXE" paths -i "$OUTPUT_FILE" -L > "${OUTPUT_FILE%.og}_paths.txt"
