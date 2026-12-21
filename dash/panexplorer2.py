@@ -2532,6 +2532,7 @@ html.Div(id='genes-cog-results', style={'display': 'none'}, children=[
                                                     # changes at each computation of the segments (Display graphes, chromosome, size):
                                                     # triggers the tables, circos, statistics and controls of the tab Segments
                                                     dcc.Store(id='segments_version'),
+                                                    dcc.Store(id='segments_min_length_user'),
                                                     # light copies of the gene tables (cluster ids of the displayed rows + total),
                                                     # filled in the browser: the analyses no longer upload the whole tables
                                                     dcc.Store(id='table_pangenes-light'),
@@ -2606,12 +2607,16 @@ html.Div(id='genes-cog-results', style={'display': 'none'}, children=[
                                 html.Div(style={"display": "flex", "alignItems": "center"}, children=[
                                     html.Label("Min. segment size (bp):", style={"marginLeft": "20px", "marginRight": "8px"},
                                                title="Segments shorter than this size are ignored, on all the chromosomes. "
-                                                     "A smaller size gives more segments (longer computation and display)."),
+                                                     "A smaller size gives more segments (longer computation and display). "
+                                                     "By default, the size is adjusted automatically to the number of segments "
+                                                     "of the pangenome (larger for large or diverse genomes)."),
                                     html.Div(dcc.Slider(id='segments_min_length', min=0, max=len(SEGMENTS_MIN_LENGTH_STEPS) - 1, step=None,
                                                         value=SEGMENTS_MIN_LENGTH_STEPS.index(SEGMENTS_MIN_LENGTH_DEFAULT), included=False,
                                                         marks={i: (f"{s // 1000}k" if s >= 1000 else str(s))
                                                                for i, s in enumerate(SEGMENTS_MIN_LENGTH_STEPS)}),
                                              style={"width": "360px", "paddingTop": "18px"}),
+                                    html.Span(id='segments_min_length_info',
+                                              style={"marginLeft": "8px", "fontSize": "12px", "color": "#666", "fontStyle": "italic"}),
                                 ]),
                             ]), 
                             
@@ -2640,6 +2645,19 @@ html.Div(id='genes-cog-results', style={'display': 'none'}, children=[
                                                     dbc.CardBody(
                                                         [
                                                             html.Div(id='pav_graph_segments_container', children=[
+                                                                html.Div(style={"display": "flex", "alignItems": "center", "gap": "10px"}, children=[
+                                                                    html.Label("Draw segments:"),
+                                                                    dcc.RadioItems(
+                                                                        id='segments_heatmap_mode',
+                                                                        options=[
+                                                                            {'label': ' Physical position, proportional size', 'value': 'physical'},
+                                                                            {'label': ' Ordered, colored by size', 'value': 'ordered'},
+                                                                        ],
+                                                                        value='physical',
+                                                                        inline=True,
+                                                                        className="pe-radio-group"
+                                                                    ),
+                                                                ]),
                                                                 dcc.Loading(fullscreen_graph("graph_gfa2",height="600px")),
                                                             ]),
                                                             html.Div(id='upset_graph_segments_container', style={"display": "none"}, children=[
@@ -4466,8 +4484,9 @@ def display_local_synteny(n_clicks, cell, metadata_table, projets, reference=Non
 def display_click_data_GFA(clickData, metadata_table, projets, url, reference, session, current_node_list):
     node = 1
     if clickData:
-        wjdata = json.loads(json.dumps(clickData, indent=2))
-        node = wjdata['points'][0]['x']
+        node = _segment_from_gfa2_click(clickData, session, reference)
+        if not node:
+            raise PreventUpdate   # gap of the physical view
 
     selected_node = "Selected node: " + str(node)
     infos = get_node_details(node, projets, reference, session)
@@ -4678,9 +4697,11 @@ def send_selected_to_subgraph(n_clicks, selected_rows, current_list):
     Input('btn-clear-pav-highlight', 'n_clicks'),
     State('segment-search-table', 'selectedRows'),
     State('pav-node-names-store', 'data'),
+    State('current_session', 'value'),
+    State('reference', 'value'),
     prevent_initial_call=True
 )
-def show_nodes_on_pav(n_show, n_clear, selected_rows, node_names):
+def show_nodes_on_pav(n_show, n_clear, selected_rows, node_names, session=None, reference=None):
     ctx = callback_context
     patched = Patch()
 
@@ -4711,19 +4732,32 @@ def show_nodes_on_pav(n_show, n_clear, selected_rows, node_names):
     # Selected rows carry plain integer Node IDs from the search table
     selected_ids = [str(r['Node']) for r in selected_rows]
 
+    # physical view of the segments: x = positions (bp) of the columns
+    physical_cols, physical_edges = None, None
+    cols = _segments_heatmap_columns(session, reference) if session and reference else None
+    if cols and cols.get("nodes"):
+        physical_cols = {str(n): c for c, n in enumerate(cols["nodes"]) if n is not None}
+        physical_edges = cols["edges"]
+
     shapes = []
     matched = []
     for nid in selected_ids:
         idx = node_id_to_index.get(nid)
         if idx is None:
             continue
+        x0, x1 = idx - 0.5, idx + 0.5
+        if physical_cols is not None:
+            col = physical_cols.get(str(node_names[idx]))
+            if col is None:
+                continue
+            x0, x1 = physical_edges[col], physical_edges[col + 1]
         matched.append(nid)
         shapes.append(dict(
             type='rect',
             xref='x',
             yref='paper',
-            x0=idx - 0.5,
-            x1=idx + 0.5,
+            x0=x0,
+            x1=x1,
             y0=0,
             y1=1,
             fillcolor='#39FF14',
@@ -4957,8 +4991,9 @@ def update_detail_segment(event_pav,projets,metadata_table,reference,session,cel
     segment = ""
     infos = ""
     if triggered_table == "graph_gfa2":
-        wjdata = json.loads(json.dumps(event_pav, indent=2))
-        segment = wjdata['points'][0]['x']
+        segment = _segment_from_gfa2_click(event_pav, session, reference)
+        if not segment:
+            raise PreventUpdate
     elif triggered_table in ("table_segments_list", "table_segments_core", "table_segments_specific", "circos-segments"):
         segment = get_segment_from_trigger(triggered_table, cell_segment, cell_core, cell_specific, event_circos)
         if not segment:
@@ -5192,14 +5227,28 @@ app.clientside_callback(
 # Popup of a segment: opened in the browser (clientside), details filled by update_detail_segment.
 app.clientside_callback(
     """
-    function(pav, c1, c2, c3, circ) {
+    function(pav, c1, c2, c3, circ, fig) {
         const dc = window.dash_clientside;
         const trig = ((dc.callback_context.triggered || [])[0] || {}).prop_id || "";
         const id = trig.split(".")[0];
         const cells = {table_segments_list: c1, table_segments_core: c2, table_segments_specific: c3};
         let segment = "";
         if (id === "graph_gfa2" && pav && pav.points && pav.points.length) {
-            segment = String(pav.points[0].x);
+            const p = pav.points[0];
+            const meta = (fig && fig.layout && fig.layout.meta) || {};
+            const cols = meta.segment_columns;
+            if (typeof p.x === "string" || !cols) {
+                segment = String(p.x);
+            } else {
+                // physical view: column of the click -> segment (null = gap)
+                let c = Array.isArray(p.pointNumber) ? p.pointNumber[1] : -1;
+                if (!(c >= 0 && c < cols.length)) {
+                    const e = meta.segment_edges || [];
+                    c = -1;
+                    for (let i = 0; i + 1 < e.length; i++) { if (p.x >= e[i] && p.x <= e[i + 1]) { c = i; break; } }
+                }
+                segment = (c >= 0 && cols[c]) ? String(cols[c]) : "";
+            }
         } else if (id in cells) {
             const c = cells[id];
             if (c) {
@@ -5223,6 +5272,7 @@ app.clientside_callback(
     Input('table_segments_core', 'cellClicked'),
     Input('table_segments_specific', 'cellClicked'),
     Input('circos-segments', 'eventDatum'),
+    State('graph_gfa2', 'figure'),
     prevent_initial_call=True
 )
 
@@ -6318,8 +6368,10 @@ def choose_reference_genome(options, cell_changed, selected_rows, row_data, curr
 # Placeholder callback to trigger (heavy) graph update — you can replace body with original update_graph function
 # minimal size of the segments: automatic threshold = smallest size (among those of generateNodePAVfromGFA.pl)
 # keeping at most SEGMENTS_AUTO_MAX_SEGMENTS segments and SEGMENTS_AUTO_MAX_CELLS cells (segments x genomes)
-SEGMENTS_AUTO_MAX_SEGMENTS = 50000
-SEGMENTS_AUTO_MAX_CELLS = 500000
+SEGMENTS_AUTO_MAX_SEGMENTS = 30000
+SEGMENTS_AUTO_MAX_CELLS = 300000
+# Default: automatic threshold (the slider is then moved to the size chosen). A size chosen with the slider
+# is kept (store segments_min_length_user) as long as the project and the reference do not change.
 SEGMENTS_MIN_LENGTH_RANGE = (10, 10000)
 
 
@@ -6335,6 +6387,15 @@ def _segments_min_length_request(value):
     except ValueError:
         return "auto"
     return str(min(max(size, SEGMENTS_MIN_LENGTH_RANGE[0]), SEGMENTS_MIN_LENGTH_RANGE[1]))
+
+
+def _segments_min_length_for_project(user_choice, project, reference):
+    """Minimal size for a new computation of the segments: the size chosen with the slider for this project
+    and this reference, else 'auto' (threshold adapted to the number of segments of the pangenome)."""
+    if (isinstance(user_choice, dict) and user_choice.get("project") == project
+            and user_choice.get("reference") == reference and user_choice.get("size") in SEGMENTS_MIN_LENGTH_STEPS):
+        return str(user_choice["size"])
+    return "auto"
 
 
 def _segments_min_length_from_controls(slider_index):
@@ -6358,6 +6419,390 @@ def _segments_min_length_arg(request, nb_genomes):
     if request != "auto":
         return request
     return "auto:" + str(min(SEGMENTS_AUTO_MAX_SEGMENTS, SEGMENTS_AUTO_MAX_CELLS // max(1, nb_genomes)))
+
+
+# ── Heatmap PAV of the segments: two modes ──────────────────────────────────────────────────
+# "ordered": one column per segment, in the order of the reference, colour = symlog of the size
+# "physical": segments at their position on the reference, width = size,
+#             colour = presence (same / inverted orientation) or absence
+SEGMENTS_HEATMAP_ORDERED = "ordered"
+SEGMENTS_HEATMAP_PHYSICAL = "physical"
+# gaps between two segments (segments below the minimal size) narrower than this fraction of the
+# displayed length are not drawn (sub-pixel; this halves the number of columns)
+SEGMENTS_PHYSICAL_GAP_FRACTION = 1.0 / 4000
+
+
+def _segments_requested_mode_file(session):
+    return f"{tmp_dir}/{session}.segments_heatmap_mode"
+
+
+def _segments_requested_mode(session):
+    """Mode of the segments heatmap chosen in the interface (saved by change_segments_heatmap_mode)."""
+    try:
+        with open(_segments_requested_mode_file(session)) as fh:
+            return SEGMENTS_HEATMAP_ORDERED if fh.read().strip() == SEGMENTS_HEATMAP_ORDERED else SEGMENTS_HEATMAP_PHYSICAL
+    except Exception:
+        return SEGMENTS_HEATMAP_PHYSICAL   # default mode (as the radio button of the interface)
+
+
+def _segments_columns_file(session, reference):
+    """Columns of the heatmap in physical mode (node of each column, None = gap, and x edges);
+    absent in ordered mode. Used to find the segment of a click."""
+    return f"{tmp_dir}/{session}.{reference}.segments.heatmap_columns.json"
+
+
+def _segments_drawn_mode_file(session, reference):
+    return f"{tmp_dir}/{session}.{reference}.segments.heatmap_mode_drawn"
+
+
+def _segments_drawn_mode(session, reference):
+    try:
+        with open(_segments_drawn_mode_file(session, reference)) as fh:
+            return fh.read().strip()
+    except Exception:
+        return None
+
+
+def _segments_heatmap_columns(session, reference):
+    try:
+        with open(_segments_columns_file(session, reference)) as fh:
+            return json.load(fh)
+    except Exception:
+        return None
+
+
+def _segment_from_gfa2_click(click_data, session, reference):
+    """Segment (e.g. '12_3456') clicked in graph_gfa2, in both modes (None if a gap / nothing)."""
+    try:
+        point = click_data["points"][0]
+    except Exception:
+        return None
+    x = point.get("x")
+    if isinstance(x, str):
+        return x   # ordered mode: categorical axis = segment names
+    cols = _segments_heatmap_columns(session, reference) if session and reference else None
+    if not cols:
+        return None if x is None else str(x)
+    nodes, edges = cols.get("nodes") or [], cols.get("edges") or []
+    pn = point.get("pointNumber")
+    if isinstance(pn, (list, tuple)) and len(pn) == 2 and isinstance(pn[1], int) and 0 <= pn[1] < len(nodes):
+        return nodes[pn[1]]
+    try:
+        import bisect
+        c = bisect.bisect_right(edges, float(x)) - 1
+        return nodes[c] if 0 <= c < len(nodes) else None
+    except Exception:
+        return None
+
+
+def _segments_physical_columns(prefix, node_names):
+    """Columns of the physical heatmap: x edges (bp, cumulative if several chromosomes), index of the
+    row of node_pav.tsv of each column (None = gap), node of each column, chromosomes (name, start, end)."""
+    pos = pd.read_csv(prefix + ".node_positions.tsv", sep="\t", dtype={"Node": str})
+    if "Chrom" not in pos.columns:
+        pos["Chrom"] = ""
+    pos["Chrom"] = pos["Chrom"].fillna("").astype(str)
+    pos = pos.drop_duplicates(subset="Node")
+    chroms, offsets, acc = [], {}, 0
+    for c in dict.fromkeys(pos["Chrom"]):
+        offsets[c] = acc
+        end = int(pos.loc[pos["Chrom"] == c, "End"].max())
+        chroms.append((c, acc, acc + end))
+        acc += end
+    df = pd.DataFrame({"Node": [str(n) for n in node_names], "row": range(len(node_names))}).merge(pos, on="Node", how="inner")
+    df["x0"] = df["Chrom"].map(offsets).fillna(0) + df["Start"] - 1
+    df["x1"] = df["Chrom"].map(offsets).fillna(0) + df["End"]
+    df = df.sort_values(["x0", "row"])
+    span = max(1, acc)
+    gap_min = span * SEGMENTS_PHYSICAL_GAP_FRACTION
+    edges, rows, nodes = [], [], []
+    right = None
+    for x0, x1, row, node in zip(df["x0"].tolist(), df["x1"].tolist(), df["row"].tolist(), df["Node"].tolist()):
+        if right is None:
+            edges.append(float(x0))
+        elif x0 - right > gap_min:
+            # gap (segments below the minimal size, or not in the graph): empty column
+            rows.append(None)
+            nodes.append(None)
+            edges.append(float(x0))
+        # (small gap: the segment starts at the end of the previous one)
+        right = max(float(x1), edges[-1] + 1)
+        edges.append(right)
+        rows.append(int(row))
+        nodes.append(node)
+    return edges, rows, nodes, chroms
+
+
+# above this number of cells (genomes x segments), the hover of the segments heatmap only gives the
+# name and position of the segment (not its value in the genome): lighter figure
+SEGMENTS_HOVER_FULL_MAX_CELLS = 400000
+
+
+def _segments_chromosome_hover(chrom_names, field):
+    """Value stored in customdata[field] for each chromosome of the reference, and text of the chromosome
+    in the hover template: the name itself (one chromosome), prefix + number ('Chr%{customdata[5]:02d}')
+    when all the names end with distinct numbers, else 'chromosome #k' (order of the matrix)."""
+    names = [str(c) for c in chrom_names]
+    if len(names) <= 1:
+        name = names[0] if names else ""
+        return {name: 0}, name.replace("%{", "% {")
+    ref = "%{customdata[" + str(field) + "]"
+    found = [re.match(r"^(.*?)(\d+)$", n) for n in names]
+    if (all(found) and len({m.group(1) for m in found}) == 1
+            and len({int(m.group(2)) for m in found}) == len(names)):
+        prefix = found[0].group(1).replace("%{", "% {")
+        widths = {len(m.group(2)) for m in found}
+        padded = len(widths) == 1 and any(m.group(2).startswith("0") for m in found)
+        fmt = f":0{widths.pop()}d" if padded else ""
+        return {n: int(m.group(2)) for n, m in zip(names, found)}, prefix + ref + fmt + "}"
+    return {n: i + 1 for i, n in enumerate(names)}, "chromosome #" + ref + "}"
+
+
+def _segments_hover_data(prefix, node_names, z_original, mode):
+    """customdata (genomes x segments x k, int32) and hover template of the segments heatmap: name of the
+    segment ('12_3456'), start - end (and chromosome) on the reference, value in the genome (+/- size,
+    0 = absent). Above SEGMENTS_HOVER_FULL_MAX_CELLS cells: name and position only (lighter); the name is
+    then taken from the x axis in ordered mode."""
+    n = len(node_names)
+    z = np.asarray(z_original, dtype=float)
+    n_genomes = z.shape[0] if z.ndim == 2 else 0
+    full = n_genomes * n <= SEGMENTS_HOVER_FULL_MAX_CELLS
+    name_from_x = (not full) and mode == SEGMENTS_HEATMAP_ORDERED
+    # fields: [count, id,] start, end, [value,] [chromosome]
+    fields = ([] if name_from_x else ["count", "id"]) + ["start", "end"] + (["value"] if full else [])
+    col = {f: i for i, f in enumerate(fields)}
+    count = np.zeros(n, dtype=np.int32)
+    gfa_id = np.zeros(n, dtype=np.int32)
+    for i, name in enumerate(node_names):
+        parts = str(name).split("_")
+        if len(parts) >= 2 and parts[0].isdigit() and parts[-1].isdigit():
+            count[i], gfa_id[i] = int(parts[0]), int(parts[-1])
+    start = np.zeros(n, dtype=np.int32)
+    end = np.zeros(n, dtype=np.int32)
+    chrom = np.zeros(n, dtype=np.int32)
+    chrom_text = ""
+    try:
+        pos = pd.read_csv(prefix + ".node_positions.tsv", sep="\t", dtype={"Node": str})
+        if "Chrom" not in pos.columns:
+            pos["Chrom"] = ""
+        pos["Chrom"] = pos["Chrom"].fillna("").astype(str)
+        pos = pos.drop_duplicates(subset="Node").set_index("Node")
+        values, chrom_text = _segments_chromosome_hover(list(dict.fromkeys(pos["Chrom"])), len(fields))
+        pos = pos.reindex([str(x) for x in node_names])
+        ok = pos["Start"].notna().values
+        start[ok] = pos["Start"].values[ok].astype(np.int64)
+        end[ok] = pos["End"].values[ok].astype(np.int64)
+        chrom[ok] = pos["Chrom"].map(values).fillna(0).values[ok].astype(np.int64)
+    except Exception as e:
+        logger.warning("Positions of the segments not read for the hover: %s", e)
+    several = ("customdata[" + str(len(fields))) in chrom_text
+    k = len(fields) + (1 if several else 0)
+    cd = np.empty((n_genomes, n, k), dtype=np.int32)
+    per_segment = {"count": count, "id": gfa_id, "start": start, "end": end}
+    for f, i in col.items():
+        if f in per_segment:
+            cd[:, :, i] = per_segment[f][None, :]
+    if full and n_genomes:
+        cd[:, :, col["value"]] = np.nan_to_num(z).astype(np.int64)
+    if several:
+        cd[:, :, len(fields)] = chrom[None, :]
+    where = (chrom_text + ":") if chrom_text else ""
+    name = "%{x}" if name_from_x else "%{customdata[0]}_%{customdata[1]}"
+    template = ("<b>Segment " + name + "</b>"
+                "<br>Position on the reference: " + where +
+                "%{customdata[" + str(col["start"]) + "]:,} - %{customdata[" + str(col["end"]) + "]:,} bp"
+                "<br>Genome: %{y}")
+    if full:
+        template += ("<br>In this genome: %{customdata[" + str(col["value"]) + "]:,}"
+                     " (size in bp, negative = inverted, 0 = absent)")
+    template += "<br><i>click for the details of the segment</i><extra></extra>"
+    return cd, template
+
+
+def _segments_save_drawn(session, reference, mode, columns):
+    """Columns (physical mode only) and mode drawn, for the clicks and change_segments_heatmap_mode."""
+    try:
+        if columns:
+            with open(_segments_columns_file(session, reference), "w") as fh:
+                json.dump(columns, fh)
+        else:
+            _unlink_quiet(_segments_columns_file(session, reference))
+        with open(_segments_drawn_mode_file(session, reference), "w") as fh:
+            fh.write(mode)
+    except Exception as e:
+        logger.warning("Columns of the segments heatmap not saved: %s", e)
+
+
+def _segments_physical_figure(session, reference, list_sp2, df_pav_node, list_strains, z_original,
+                              scoary_file, specific_to, seg_scope, hover=None):
+    prefix = f"{tmp_dir}/{session}.{reference}.segments"
+    node_names = df_pav_node["Node"].astype(str).tolist()
+    edges, rows, nodes, chroms = _segments_physical_columns(prefix, node_names)
+    n_genomes = len(list_sp2)
+    if not rows or not len(z_original):
+        return go.Figure(), None
+    sign = np.sign(np.asarray(z_original, dtype=float))          # genomes x segments: 1, -1, 0
+    idx = np.array([r if r is not None else -1 for r in rows])
+    z = sign[:, idx]
+    z[:, idx < 0] = np.nan
+    z_list = [[None if np.isnan(v) else int(v) for v in line] for line in z.tolist()]
+    if hover is None:
+        hover = _segments_hover_data(prefix, node_names, z_original, SEGMENTS_HEATMAP_PHYSICAL)
+    cd = hover[0][:, np.where(idx < 0, 0, idx), :]   # gaps: not hovered (z = None)
+
+    colorscale = [[0, "#b2182b"], [1 / 3, "#b2182b"], [1 / 3, "#ffffff"], [2 / 3, "#ffffff"],
+                  [2 / 3, "#2166ac"], [1, "#2166ac"]]
+    heatmap = go.Heatmap(
+        z=z_list, x=edges, y=list_sp2, zmin=-1.5, zmax=1.5, colorscale=colorscale,
+        colorbar=dict(tickvals=[-1, 0, 1], ticktext=["Present (inverted)", "Absent", "Present"], len=0.6),
+        customdata=cd, hovertemplate=hover[1],
+        hoverongaps=False)
+
+    multi = len(chroms) > 1
+    x_title = ("Cumulative position on the reference chromosomes (bp)" if multi
+               else "Position on the reference" + (f" (chromosome {chroms[0][0]})" if chroms and chroms[0][0] else "") + " (bp)")
+    title = ('Presence/absence matrix of segments in the pangenome graph' + seg_scope +
+             '. <br>Segments are drawn at their position in the reference genome, with a width proportional to their size. '
+             'Grey = regions without analysed segment.')
+
+    pvalues = None
+    if specific_to is not None and len(specific_to) > 0 and scoary_file and os.path.exists(scoary_file):
+        df_sc = pd.read_csv(scoary_file)
+        df_sc["log_pval"] = -np.log10(df_sc["Naive_p"])
+        pvalues = pd.merge(df_sc, df_pav_node, on="Node", how="right")["log_pval"].tolist()
+
+    if pvalues is not None:
+        fig = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[0.5, 0.5], vertical_spacing=0.05)
+        fig.add_trace(heatmap, row=1, col=1)
+        xs, ys = [], []
+        for c, r in enumerate(rows):
+            if r is not None:
+                xs.append((edges[c] + edges[c + 1]) / 2)
+                ys.append(pvalues[r])
+        fig.add_trace(go.Scatter(x=xs, y=ys, mode="markers", marker=dict(size=5, color="MediumPurple")), row=2, col=1)
+        fig.update_yaxes(title_text="-log10(pvalues)", row=2, col=1)
+        fig.update_yaxes(tickmode="linear", autorange="reversed", row=1, col=1)
+        fig.update_xaxes(title_text=x_title, row=2, col=1)
+        fig.update_layout(height=900)
+        title += " <br>Pan-GWAS results are shown below the PAV matrix."
+    else:
+        fig = go.Figure(data=heatmap)
+        fig.update_yaxes(autorange="reversed", tickmode="linear")
+        fig.update_xaxes(title_text=x_title)
+
+    shapes, annotations = [], []
+    if multi:
+        for name, start, end in chroms:
+            if start > 0:
+                shapes.append(dict(type="line", xref="x", yref="paper", x0=start, x1=start, y0=0, y1=1,
+                                   line=dict(color="black", width=1)))
+            annotations.append(dict(x=(start + end) / 2, y=1.0, xref="x", yref="paper", yanchor="bottom",
+                                    text=str(name), showarrow=False, font=dict(size=10)))
+    fig.update_layout(title=title, plot_bgcolor="#d9d9d9", shapes=shapes, annotations=annotations,
+                      meta={"segment_columns": nodes, "segment_edges": edges})
+    fig.update_xaxes(showgrid=False, zeroline=False)
+    fig.update_yaxes(showgrid=False)
+    return fig, {"nodes": nodes, "edges": edges}
+
+
+def _segments_heatmap_figure(session, reference, list_sp2, specific_to, seg_scope, mode=SEGMENTS_HEATMAP_ORDERED):
+    """PAV heatmap of the segments (graph_gfa2) from the outputs of generateNodePAVfromGFA.pl.
+    Returns (figure, node_names)."""
+    scoary_output_file2 = tmp_dir + "/" + str(session) + ".scoary_results2.txt"
+    df_pav_node = pd.read_csv(tmp_dir +"/"+str(session) + "." + str(reference) + ".segments.node_pav.tsv", sep="\t")
+    list_strains = df_pav_node.columns.tolist()
+    list_strains.remove("Node")
+    node_names = df_pav_node["Node"].astype(str).tolist()
+    #df_pav_node = df_pav_node[list_strains]
+    z_original = pd.DataFrame(columns=[])
+    if not df_pav_node.empty:
+        transposed_df_pav_node = df_pav_node[list_strains].transpose()
+        # genomes without any path in the analysed region are absent from the file: 0
+        df_ordered = transposed_df_pav_node.reindex(list_sp2).fillna(0)
+        z_original = df_ordered.values
+
+    prefix = f"{tmp_dir}/{session}.{reference}.segments"
+    if mode == SEGMENTS_HEATMAP_PHYSICAL and not df_pav_node.empty:
+        try:
+            graph_gfa2, columns = _segments_physical_figure(session, reference, list_sp2, df_pav_node, list_strains,
+                                                            z_original, scoary_output_file2, specific_to, seg_scope)
+            if columns:
+                _segments_save_drawn(session, reference, SEGMENTS_HEATMAP_PHYSICAL, columns)
+                return graph_gfa2, node_names
+        except Exception as e:
+            logger.warning("Physical view of the segments not built: %s", e)
+    mode = SEGMENTS_HEATMAP_ORDERED
+    hover = (_segments_hover_data(prefix, node_names, z_original, mode) if not df_pav_node.empty
+             else (None, None))
+
+    # Transformation symlog (float32: lighter figure)
+    z_symlog = (np.sign(z_original) * np.log10(np.abs(z_original) + 1)).astype(np.float32)
+
+    if specific_to is not None and len(specific_to) > 0 and os.path.exists(scoary_output_file2):
+
+        df_scoary_results2 = pd.read_csv(scoary_output_file2)
+        df_scoary_results2["log_pval"] = -np.log10(df_scoary_results2["Naive_p"])
+        #df_pav_node = pd.read_csv(tmp_dir +"/"+str(session) + "." + str(reference) + ".segments.node_pav.tsv", sep="\t")
+        merged_with_positions_scoary2 = pd.merge(df_scoary_results2, df_pav_node, left_on='Node', right_on='Node', how='right')
+        pvalues_list2 = merged_with_positions_scoary2['log_pval'].tolist()
+        graph_gfa2 = make_subplots(
+            rows=2,
+            cols=1,
+            shared_xaxes=True,
+            row_heights=[0.5, 0.5], 
+            vertical_spacing=0.05
+        )
+        # Heatmap
+        graph_gfa2.add_trace(
+            go.Heatmap(
+                    z=z_symlog,
+                    x=node_names,
+			y=list_sp2,
+                    colorscale='RdBu',
+                    zmid=0,
+                    customdata=hover[0],
+                    hovertemplate=hover[1] or 'x: %{x}<br>y: %{y}<extra></extra>',
+                    hoverongaps = False),
+            row=1,
+            col=1
+        )
+        # Scatter
+        graph_gfa2.add_trace(
+            go.Scatter(
+                
+                x=node_names,
+                y=pvalues_list2,
+                mode="markers",
+                #hover_data=["Gene","log_pval"],
+                marker=dict(size=5, color='MediumPurple')
+            ),
+            row=2,
+            col=1
+        )
+        graph_gfa2.update_yaxes(title_text="-log10(pvalues)", row=2, col=1)
+        graph_gfa2.update_yaxes(tickmode="linear", row=1, col=1)
+        graph_gfa2.update_layout(height=900)
+        graph_gfa2.update_layout(title='Presence/absence matrix of segments in the pangenome graph' + seg_scope + '. <br>Segments are ordered according to their position in the reference genome. The color scale is symlog transformed (base 10) of the segment size. <br>Pan-GWAS results are shown below the PAV matrix.')
+
+    else:
+
+        graph_gfa2 = go.Figure(data=go.Heatmap(
+                z=z_symlog,
+                x=node_names,
+                y=list_sp2,
+                colorscale='RdBu',
+                zmid=0,
+                showscale=True,
+                customdata=hover[0],
+                hovertemplate=hover[1] or 'x: %{x}<br>y: %{y}<extra></extra>',
+                hoverongaps = False))
+        graph_gfa2.update_yaxes(autorange="reversed",tickmode="linear")
+        graph_gfa2.update_layout(
+            title='Presence/absence matrix of segments in the pangenome graph' + seg_scope + '. <br>Segments are ordered according to their position in the reference genome. The color scale is symlog transformed (base 10) of the segment size.',
+        )
+
+    _segments_save_drawn(session, reference, SEGMENTS_HEATMAP_ORDERED, None)
+    return graph_gfa2, node_names
 
 
 # files written by generateNodePAVfromGFA.pl (<prefix>.<suffix>)
@@ -6487,84 +6932,8 @@ def _build_segments_outputs(directory, session, reference, list_sp2, specific_to
 
             # scoary_table2 = df_scoary_results2.to_dict('records')
 
-        df_pav_node = pd.read_csv(tmp_dir +"/"+str(session) + "." + str(reference) + ".segments.node_pav.tsv", sep="\t")
-        list_strains = df_pav_node.columns.tolist()
-        list_strains.remove("Node")
-        node_names = df_pav_node["Node"].astype(str).tolist()
-        #df_pav_node = df_pav_node[list_strains]
-        z_original = pd.DataFrame(columns=[])
-        if not df_pav_node.empty:
-            transposed_df_pav_node = df_pav_node[list_strains].transpose()
-            # genomes without any path in the analysed region are absent from the file: 0
-            df_ordered = transposed_df_pav_node.reindex(list_sp2).fillna(0)
-            z_original = df_ordered.values
-
-        # Transformation symlog
-        z_symlog = np.sign(z_original) * np.log10(np.abs(z_original) + 1) 
-
-        if specific_to is not None and len(specific_to) > 0 and os.path.exists(scoary_output_file2):
-
-            df_scoary_results2 = pd.read_csv(scoary_output_file2)
-            df_scoary_results2["log_pval"] = -np.log10(df_scoary_results2["Naive_p"])
-            #df_pav_node = pd.read_csv(tmp_dir +"/"+str(session) + "." + str(reference) + ".segments.node_pav.tsv", sep="\t")
-            merged_with_positions_scoary2 = pd.merge(df_scoary_results2, df_pav_node, left_on='Node', right_on='Node', how='right')
-            pvalues_list2 = merged_with_positions_scoary2['log_pval'].tolist()
-            graph_gfa2 = make_subplots(
-                rows=2,
-                cols=1,
-                shared_xaxes=True,
-                row_heights=[0.5, 0.5], 
-                vertical_spacing=0.05
-            )
-            # Heatmap
-            graph_gfa2.add_trace(
-                go.Heatmap(
-                        z=z_symlog,
-                        x=node_names,
-			y=list_sp2,
-                        colorscale='RdBu',
-                        zmid=0,
-                        customdata=z_original,
-                        hovertemplate='x: %{x}<br>y: %{y}<br>valeur: %{z}<extra></extra>',
-                        hoverongaps = False),
-                row=1,
-                col=1
-            )
-            # Scatter
-            graph_gfa2.add_trace(
-                go.Scatter(
-                    
-                    x=node_names,
-                    y=pvalues_list2,
-                    mode="markers",
-                    #hover_data=["Gene","log_pval"],
-                    marker=dict(size=5, color='MediumPurple')
-                ),
-                row=2,
-                col=1
-            )
-            graph_gfa2.update_yaxes(title_text="-log10(pvalues)", row=2, col=1)
-            graph_gfa2.update_yaxes(tickmode="linear", row=1, col=1)
-            graph_gfa2.update_layout(height=900)
-            graph_gfa2.update_layout(title='Presence/absence matrix of segments in the pangenome graph' + seg_scope + '. <br>Segments are ordered according to their position in the reference genome. The color scale is symlog transformed (base 10) of the segment size. <br>Pan-GWAS results are shown below the PAV matrix.')
-
-        else:
-
-            graph_gfa2 = go.Figure(data=go.Heatmap(
-                    z=z_symlog,
-                    x=node_names,
-                    y=list_sp2,
-                    colorscale='RdBu',
-                    zmid=0,
-                    showscale=True,
-                    customdata=z_original,
-                    hovertemplate='x: %{x}<br>y: %{y}<br>valeur: %{z}<extra></extra>',
-                    hoverongaps = False))
-            graph_gfa2.update_yaxes(autorange="reversed",tickmode="linear")
-            graph_gfa2.update_layout(
-                title='Presence/absence matrix of segments in the pangenome graph' + seg_scope + '. <br>Segments are ordered according to their position in the reference genome. The color scale is symlog transformed (base 10) of the segment size.',
-            )
-
+        graph_gfa2, node_names = _segments_heatmap_figure(session, reference, list_sp2, specific_to, seg_scope,
+                                                          _segments_requested_mode(session))
 
         try:
             df_upset_segments = pd.read_csv(f"{tmp_dir}/{session}.{reference}.segments.node_pav.binary.csv",index_col=0)
@@ -6680,11 +7049,12 @@ def _build_segments_outputs(directory, session, reference, list_sp2, specific_to
     State('pav_search_combine','value'),
     State('segments_chromosome','value'),
     State('segments_min_length','value'),
+    State('segments_min_length_user','data'),
 
     background=True,
     prevent_initial_call=True
 )
-def trigger_heavy_update(reference,ordering,colorizing,colorizing_labels,proj_title,url,n_clicks,specific_to,cluster_search,bedfile,metadata_table,current_layout,current_tracks,chromosome, minimal_size_block, search_type='keyword', search_mode='highlight', search_combine='or', segments_chromosome=None, segments_min_length=None):
+def trigger_heavy_update(reference,ordering,colorizing,colorizing_labels,proj_title,url,n_clicks,specific_to,cluster_search,bedfile,metadata_table,current_layout,current_tracks,chromosome, minimal_size_block, search_type='keyword', search_mode='highlight', search_combine='or', segments_chromosome=None, segments_min_length=None, segments_min_length_user=None):
     # the Circos is entirely rebuilt here: its layout / tracks are no longer sent by the browser
     current_layout, current_tracks = None, [{}, {}, {}, {}]
     if not proj_title:
@@ -7733,7 +8103,7 @@ def trigger_heavy_update(reference,ordering,colorizing,colorizing_labels,proj_ti
     #############################################################################################
     tab_style_segments, node_names, graph_gfa2, upset_plot_segments, nb_segments, nb_links = _build_segments_outputs(
         directory, session, reference, list_sp2, specific_to, segments_chromosome,
-        _segments_min_length_from_controls(segments_min_length))
+        _segments_min_length_for_project(segments_min_length_user, proj_title, reference))
 
     dprint("ok5")
     
@@ -11631,6 +12001,81 @@ def toggle_country_genomes(n_clicks, selected_rows, row_data, mode=None):
     return [r for r in row_data if str(r.get("Strain name")) in new_selected]
 
 
+# Dimensions (en pixels) de l'upset plot, voir _compact_upset_layout
+UPSET_BAR_HEIGHT = 220        # barplot "Intersection Size"
+UPSET_SET_SIZE_WIDTH = 130    # barplot "Set Size"
+UPSET_COLUMN_WIDTH = 38       # largeur d'une intersection
+UPSET_MIN_MATRIX_WIDTH = 450
+
+
+def _upset_row_height(nb_genomes):
+    """Hauteur (px) d'une ligne de points : genereuse pour peu de genomes,
+    plus serree au-dela, sans descendre sous une taille de nom lisible."""
+    for max_genomes, row_height in ((10, 30), (20, 26), (40, 22), (80, 18)):
+        if nb_genomes <= max_genomes:
+            return row_height
+    return 15
+
+
+def _compact_upset_layout(fig, df_binary):
+    """Recale les 3 panneaux de l'upset plot en pixels. plotly_upset repartit
+    l'espace en fractions fixes (la moitie de la largeur pour "Set Size", une
+    matrice de points ecrasee quand il y a beaucoup de genomes) : ici la hauteur
+    de la figure suit le nombre de genomes, le reste garde une taille fixe.
+    Axes : x2/y2 = intersections, x3/y3 = set size, x4/y4 = matrice de points."""
+    names = [str(c) for c in df_binary.columns]
+    nb_genomes = max(1, len(names))
+    row_height = _upset_row_height(nb_genomes)
+    font_size = min(13, row_height - 4)
+    marker_size = min(15, round(row_height * 0.6))
+
+    intersections = [t for t in fig.data if t.type == "bar" and t.xaxis == "x2"]
+    set_sizes = [t for t in fig.data if t.type == "bar" and t.xaxis == "x3"]
+    nb_columns = max([len(t.x) for t in intersections] or [1])
+    max_intersection = max([int(max(t.y)) for t in intersections if len(t.y)] or [1]) or 1
+    max_set_size = max([int(max(t.x)) for t in set_sizes if len(t.x)] or [1]) or 1
+
+    # largeurs
+    names_width = max(75, int(max(len(n) for n in names or [""]) * font_size * 0.6) + 20)
+    matrix_width = max(UPSET_MIN_MATRIX_WIDTH, nb_columns * UPSET_COLUMN_WIDTH)
+    margin_left, margin_right = 30 + 8 * len(str(max_set_size)), 30
+    plot_width = UPSET_SET_SIZE_WIDTH + names_width + matrix_width
+    x_split = UPSET_SET_SIZE_WIDTH / plot_width
+    x_matrix = (UPSET_SET_SIZE_WIDTH + names_width) / plot_width
+
+    # hauteurs
+    gap, margin_top, margin_bottom = 15, 70, 25
+    matrix_height = nb_genomes * row_height
+    plot_height = UPSET_BAR_HEIGHT + gap + matrix_height
+    y_matrix = matrix_height / plot_height
+    y_bars = (matrix_height + gap) / plot_height
+
+    # place au-dessus de la plus haute barre pour sa valeur, ecrite verticalement
+    label_height = 8 * len(str(max_intersection)) + 12
+    y_max = max_intersection * UPSET_BAR_HEIGHT / (UPSET_BAR_HEIGHT - label_height)
+
+    fig.update_layout(
+        width=margin_left + plot_width + margin_right,
+        height=margin_top + plot_height + margin_bottom,
+        margin=dict(l=margin_left, r=margin_right, t=margin_top, b=margin_bottom),
+        title=dict(x=0, xref="container", xanchor="left", y=1, yref="container", yanchor="top",
+                   pad=dict(l=20, t=20), font_size=16),
+        xaxis2=dict(domain=[x_matrix, 1]),
+        xaxis4=dict(domain=[x_matrix, 1], range=[-0.5, nb_columns - 0.5]),
+        yaxis2=dict(domain=[y_bars, 1], range=[0, y_max], nticks=6),
+        xaxis3=dict(domain=[0, x_split], autorange=False, range=[max_set_size, 0], nticks=4,
+                    tickfont_size=10),
+        yaxis3=dict(domain=[0, y_matrix], autorange=False, range=[nb_genomes - 0.5, -0.5]),
+        yaxis4=dict(domain=[0, y_matrix], autorange=False, range=[nb_genomes - 0.5, -0.5],
+                    tickmode="array", tickvals=list(range(nb_genomes)), ticktext=names,
+                    tickfont_size=font_size, automargin=False),
+    )
+    fig.update_traces(marker_size=marker_size, selector=dict(type="scatter", mode="markers"))
+    for trace in set_sizes:
+        trace.update(textfont_size=min(11, font_size), width=0.75)
+    return fig
+
+
 def build_upset_plot(df_binary, title,feature):
     """Construit un upset plot a partir d'une matrice binaire (0/1) dont les
     colonnes sont les souches/genomes. Fonction commune, utilisee a la fois
@@ -11644,12 +12089,8 @@ def build_upset_plot(df_binary, title,feature):
         legendgroups=[feature],
         marker_size=11,
     )
-    upset_plot.update_layout(
-        title_text=title,
-        width=2000,
-        height=800
-    )
-    return upset_plot
+    upset_plot.update_layout(title_text=title)
+    return _compact_upset_layout(upset_plot, df_binary)
 
 
 def build_geo_pie_clusters(session, clusters_path=None, map_id="geo_pie_clusters_map",
@@ -13494,6 +13935,7 @@ def segments_computed_by_display(nb_segments):
     Output('segments_chromosome_container', 'style'),
     Output('circos_segments_title', 'children'),
     Output('segments_min_length', 'value'),
+    Output('segments_min_length_info', 'children'),
     Input('segments_version', 'data'),
     State('current_session', 'value'),
     State('reference', 'value'),
@@ -13504,16 +13946,19 @@ def sync_segments_chromosome_dropdown(nb_segments, session, reference):
     hidden = {'display': 'none'}
     title = "Pangenome Segment Projection onto the Reference Genome"
     if not choice:
-        return [], None, hidden, title, no_update
+        return [], None, hidden, title, no_update, ""
     chrom = choice.get("value")
+    info = ""
+    if choice.get("min_length_mode") == "auto" and choice.get("min_length"):
+        info = f"set automatically ({choice['min_length']:,} bp) from the number of segments"
     scope = _segments_scope_text(choice, chrom)
     if scope:
         title += f" ({scope})"
     # slider = size used (automatic or chosen)
     slider = SEGMENTS_MIN_LENGTH_STEPS.index(choice["min_length"]) if choice.get("min_length") in SEGMENTS_MIN_LENGTH_STEPS else no_update
     if not choice.get("show"):
-        return [], None, hidden, title, slider
-    return choice["options"], chrom, {"display": "flex", "alignItems": "center"}, title, slider
+        return [], None, hidden, title, slider, info
+    return choice["options"], chrom, {"display": "flex", "alignItems": "center"}, title, slider, info
 
 
 
@@ -13524,6 +13969,7 @@ def sync_segments_chromosome_dropdown(nb_segments, session, reference):
     Output('graph_gfa2', 'figure', allow_duplicate=True),
     Output('pav-node-names-store', 'data', allow_duplicate=True),
     Output('graph_upset_segments', 'figure', allow_duplicate=True),
+    Output('segments_min_length_user', 'data'),
     Input('segments_chromosome', 'value'),
     State('current_session', 'value'),
     State('reference', 'value'),
@@ -13552,9 +13998,49 @@ def change_segments_chromosome(chromosome, session, reference, proj_title, speci
     list_sp2 = choice.get("genomes") or []
     if not list_sp2:
         raise PreventUpdate
+    # size different from the one used (automatic or not): moved by the user -> kept for this project / reference
+    user_choice = no_update
+    if min_length != "auto" and choice.get("min_length") != int(min_length):
+        user_choice = {"project": proj_title, "reference": reference, "size": int(min_length)}
     _, node_names, graph_gfa2, upset_plot_segments, nb_segments, nb_links = _build_segments_outputs(
         directory, session, reference, list_sp2, specific_to, chromosome, min_length)
-    return time_module.time(), graph_gfa2, node_names, upset_plot_segments
+    return time_module.time(), graph_gfa2, node_names, upset_plot_segments, user_choice
+
+
+# Mode of the segments heatmap (ordered / physical): redrawn from the files of the segments
+# (generateNodePAVfromGFA.pl not run). Also after each computation of the segments (pav-node-names-store),
+# only if the mode drawn is not the one chosen.
+@app.callback(
+    Output('graph_gfa2', 'figure', allow_duplicate=True),
+    Input('segments_heatmap_mode', 'value'),
+    Input('pav-node-names-store', 'data'),
+    State('current_session', 'value'),
+    State('reference', 'value'),
+    State('specific_to', 'value'),
+    prevent_initial_call=True
+)
+def change_segments_heatmap_mode(mode, _node_names, session, reference, specific_to):
+    if not session or not reference or not validate_session_id(session):
+        raise PreventUpdate
+    mode = SEGMENTS_HEATMAP_ORDERED if mode == SEGMENTS_HEATMAP_ORDERED else SEGMENTS_HEATMAP_PHYSICAL
+    try:
+        with open(_segments_requested_mode_file(session), "w") as fh:
+            fh.write(mode)
+    except Exception:
+        pass
+    if _segments_drawn_mode(session, reference) == mode:
+        raise PreventUpdate
+    prefix = f"{tmp_dir}/{session}.{reference}.segments"
+    choice = _load_segments_chromosome_choice(session, reference)
+    if not choice or not choice.get("genomes") or not os.path.exists(prefix + ".node_pav.tsv"):
+        raise PreventUpdate
+    seg_scope = _segments_scope_text(choice, choice.get("value"))
+    seg_scope = " (" + seg_scope + ")" if seg_scope else ""
+    timer = _StepTimer("Segments heatmap (" + mode + ")")
+    fig, _ = _segments_heatmap_figure(session, reference, choice["genomes"], specific_to, seg_scope, mode)
+    timer.step("figure")
+    timer.done()
+    return fig
 
 
 def compute_segments_view(session, reference, specific_to):
@@ -13839,6 +14325,9 @@ function(h, fig) {
         }
     }
     let added = false;
+    // physical view of the segments: columns = positions (layout.meta), not segment names
+    const physMeta = (fig.layout && fig.layout.meta) || {};
+    const physCols = physMeta.segment_columns;
     for (const it of (h.items || [])) {
         let hm = it.heatmap;
         if (displayed) {
@@ -13847,6 +14336,13 @@ function(h, fig) {
             if (!keep.length) { continue; }
             hm = Object.assign({}, hm, {x: keep.map(i => hm.x[i]),
                                         z: (hm.z || []).map(row => keep.map(i => row[i]))});
+        }
+        if (physCols && hm.x && hm.x.length && typeof hm.x[0] === "string") {
+            const pos = new Map();
+            hm.x.forEach((x, i) => pos.set(String(x), i));
+            const map = physCols.map(n => (n !== null && n !== undefined && pos.has(String(n))) ? pos.get(String(n)) : -1);
+            hm = Object.assign({}, hm, {x: physMeta.segment_edges,
+                                        z: (hm.z || []).map(row => map.map(i => i < 0 ? null : row[i]))});
         }
         data.push(hm);
         data.push(it.legend);
